@@ -358,6 +358,10 @@ class VisualEmbedBuildRefsRequest(BaseModel):
     useSamMasks: bool = False
     samRefinerId: str = "sam2.1-s"
     complexity: float = Field(default=0.5, ge=0.0, le=1.0)
+    includePrevious: Optional[bool] = None
+    preserveDrawn: bool = True
+    savePool: bool = True
+    saveAsPrevious: bool = True
 
 
 class VisualEmbedBuildRefsResponse(BaseModel):
@@ -373,6 +377,130 @@ class VisualEmbedBuildRefsResponse(BaseModel):
     topObjectness: Optional[float] = None
     latencySec: float = 0.0
     engineUsed: str = "owlv2-embed"
+    reusedCachedBoxes: int = 0
+    reusedCachedImages: int = 0
+    newlyEmbeddedBoxes: int = 0
+    newlyEmbeddedImages: int = 0
+    previousExemplarsCount: int = 0
+    previousNegativesCount: int = 0
+    previousClassesLoaded: List[str] = Field(default_factory=list)
+
+
+class VitNegPoolEntry(BaseModel):
+    id: str
+    itemId: str
+    seqIndex: int = 0
+    filename: str = ""
+    label: str = "object"
+    bbox_2d: List[int] = Field(default_factory=list)
+    createdAtIso: str = ""
+
+
+class VitAddNegativeRequest(BaseModel):
+    queryId: Optional[str] = None
+    bbox: List[float] = Field(default_factory=list)
+    label: str = "object"
+    targetClasses: Optional[List[str]] = None
+    owlModelId: Optional[str] = None
+    threshold: float = Field(default=0.65, ge=0.0, le=1.0)
+    minObjectness: float = Field(default=0.01, ge=0.0, le=1.0)
+    nmsIou: float = Field(default=0.30, ge=0.05, le=0.95)
+    useSamMasks: bool = False
+    samRefinerId: str = "sam2.1-s"
+    complexity: float = Field(default=0.5, ge=0.0, le=1.0)
+    includePrevious: Optional[bool] = None
+
+
+class VitRemoveNegativeRequest(BaseModel):
+    negId: Optional[str] = None
+    clearAll: bool = False
+    queryId: Optional[str] = None
+    searchItemId: Optional[str] = None
+    targetClasses: Optional[List[str]] = None
+    owlModelId: Optional[str] = None
+    threshold: float = Field(default=0.65, ge=0.0, le=1.0)
+    minObjectness: float = Field(default=0.01, ge=0.0, le=1.0)
+    nmsIou: float = Field(default=0.30, ge=0.05, le=0.95)
+    useSamMasks: bool = False
+    samRefinerId: str = "sam2.1-s"
+    complexity: float = Field(default=0.5, ge=0.0, le=1.0)
+
+
+class VitNegativePoolActionResponse(VisualEmbedResponse):
+    negativeRef: Optional[VitNegPoolEntry] = None
+    negativeRefs: List[VitNegPoolEntry] = Field(default_factory=list)
+
+
+class VitPoolEntry(BaseModel):
+    itemId: str
+    detectionId: str
+    label: str = "object"
+    bbox_2d: List[int] = Field(default_factory=list)
+
+
+class VitPoolSaveRequest(BaseModel):
+    entries: List[VitPoolEntry] = Field(default_factory=list)
+
+
+class VitPrevClassRefSummary(BaseModel):
+    classLabel: str
+    classKey: str
+    owlModelId: str
+    sourceJobId: str
+    exemplarCount: int
+    frameCount: int
+    negCount: int = 0
+    updatedAtIso: str
+    isSameJob: bool = False
+
+
+class VitPoolStateResponse(BaseModel):
+    jobId: str
+    owlModelId: str
+    refsByItem: Dict[str, List[str]] = Field(default_factory=dict)
+    totalBoxes: int = 0
+    negativeRefs: List[VitNegPoolEntry] = Field(default_factory=list)
+    totalNegatives: int = 0
+    previousClassRefs: List[VitPrevClassRefSummary] = Field(default_factory=list)
+    usePreviousCheckpoint: bool = False
+    checkpointSourceJobId: str = ""
+    checkpointExemplarCount: int = 0
+    checkpointNegCount: int = 0
+    checkpointClasses: List[str] = Field(default_factory=list)
+
+
+class VitLoadPreviousRequest(BaseModel):
+    queryId: Optional[str] = None
+    owlModelId: Optional[str] = None
+    targetClasses: Optional[List[str]] = None
+    references: List[VisualEmbedRefSpec] = Field(default_factory=list)
+    searchItemId: Optional[str] = None
+    threshold: float = Field(default=0.65, ge=0.0, le=1.0)
+    minObjectness: float = Field(default=0.01, ge=0.0, le=1.0)
+    nmsIou: float = Field(default=0.30, ge=0.05, le=0.95)
+    useSamMasks: bool = False
+    samRefinerId: str = "sam2.1-s"
+    complexity: float = Field(default=0.5, ge=0.0, le=1.0)
+
+
+class VitUnloadPreviousRequest(BaseModel):
+    queryId: Optional[str] = None
+    owlModelId: Optional[str] = None
+    targetClasses: Optional[List[str]] = None
+    references: List[VisualEmbedRefSpec] = Field(default_factory=list)
+    searchItemId: Optional[str] = None
+    threshold: float = Field(default=0.65, ge=0.0, le=1.0)
+    minObjectness: float = Field(default=0.01, ge=0.0, le=1.0)
+    nmsIou: float = Field(default=0.30, ge=0.05, le=0.95)
+    useSamMasks: bool = False
+    samRefinerId: str = "sam2.1-s"
+    complexity: float = Field(default=0.5, ge=0.0, le=1.0)
+
+
+class VitUnloadPreviousResponse(BaseModel):
+    ok: bool = True
+    hasActiveQuery: bool = False
+    buildResult: Optional[VisualEmbedBuildRefsResponse] = None
 
 
 class ManualFetchJobRequest(BaseModel):

@@ -6,13 +6,14 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import cv2
 import numpy as np
 from PIL import Image
 
 from auto_annotate import config as aa_config
+from auto_annotate import db as aa_db
 from auto_annotate.schemas import AutoDetection
 from engines.mlx_lora_engine import mlx_engine
 
@@ -21,6 +22,8 @@ _PT_LOCK = threading.Lock()
 
 class PyTorchVisionEngine:
     """Manages YOLOE open-vocabulary detection/seg and SAM box-to-polygon refinement."""
+
+    _NEG_EXCLUSION_MARGIN: float = 0.03
 
     def __init__(self) -> None:
         self._yoloe_model: Any = None
@@ -37,6 +40,8 @@ class PyTorchVisionEngine:
             Tuple[str, str, Tuple[str, ...], float], List[Dict[str, Any]]
         ] = {}
         self._owl_feat_cache: Dict[str, Dict[str, Any]] = {}
+        self._owl_box_embed_cache: Dict[Tuple[str, str, str], np.ndarray] = {}
+        self._owl_neg_embed_cache: Dict[Tuple[str, str, str], np.ndarray] = {}
         self._owl_visual_queries: Dict[str, Dict[str, Any]] = {}
         self._last_top_objectness: Optional[float] = None
         self._settings_configured = False
@@ -104,6 +109,8 @@ class PyTorchVisionEngine:
         self._owl_device = "cpu"
         self._owl_box_cache.clear()
         self._owl_feat_cache.clear()
+        self._owl_box_embed_cache.clear()
+        self._owl_neg_embed_cache.clear()
         self._owl_visual_queries.clear()
         self._last_top_objectness = None
         if changed:
@@ -888,9 +895,29 @@ class PyTorchVisionEngine:
             "label": "object",
             "refItemIds": set(),
             "refSpecs": [],
+            "negSpecs": [],
+            "prevClassEntries": {},
             "drawnStack": [],
             "drawnRedoStack": [],
         }
+
+    def _cache_box_embed_unlocked(
+        self, ram_key: Tuple[str, str, str], vec: np.ndarray
+    ) -> None:
+        if ram_key in self._owl_box_embed_cache:
+            self._owl_box_embed_cache.pop(ram_key, None)
+        elif len(self._owl_box_embed_cache) >= 8192:
+            self._owl_box_embed_cache.pop(next(iter(self._owl_box_embed_cache)))
+        self._owl_box_embed_cache[ram_key] = vec
+
+    def _cache_neg_embed_unlocked(
+        self, ram_key: Tuple[str, str, str], mat: np.ndarray
+    ) -> None:
+        if ram_key in self._owl_neg_embed_cache:
+            self._owl_neg_embed_cache.pop(ram_key, None)
+        elif len(self._owl_neg_embed_cache) >= 4096:
+            self._owl_neg_embed_cache.pop(next(iter(self._owl_neg_embed_cache)))
+        self._owl_neg_embed_cache[ram_key] = mat
 
     @staticmethod
     def _normalize_target_classes(
@@ -918,6 +945,13 @@ class PyTorchVisionEngine:
             or (ck.strip().lower() in allowed)
         }
 
+    @staticmethod
+    def _bucket_neg_count(bucket: Dict[str, Any]) -> int:
+        neg_box_keys = bucket.get("negBoxKeys")
+        if isinstance(neg_box_keys, set) and len(neg_box_keys) > 0:
+            return len(neg_box_keys)
+        return len(bucket.get("negatives") or [])
+
     @classmethod
     def _session_counts_unlocked(
         cls,
@@ -928,7 +962,7 @@ class PyTorchVisionEngine:
             session.get("classes") or {}, target_classes
         )
         pos_cnt = sum(len(b.get("positives") or []) for b in classes_map.values())
-        neg_cnt = sum(len(b.get("negatives") or []) for b in classes_map.values())
+        neg_cnt = sum(cls._bucket_neg_count(b) for b in classes_map.values())
         return pos_cnt, neg_cnt
 
     @classmethod
@@ -945,7 +979,7 @@ class PyTorchVisionEngine:
             classes_map.values(), key=lambda entry: str(entry.get("label", "")).lower()
         ):
             p_cnt = len(b.get("positives") or [])
-            n_cnt = len(b.get("negatives") or [])
+            n_cnt = cls._bucket_neg_count(b)
             if p_cnt == 0 and n_cnt == 0:
                 continue
             out.append(
@@ -994,12 +1028,14 @@ class PyTorchVisionEngine:
             ]
 
     def _extract_owlv2_features_unlocked(
-        self, image_path: Path
+        self, image_path: Path, *, cache_features: bool = True
     ) -> Tuple[Dict[str, Any], bool]:
         target_id = aa_config.resolve_owlv2_model_id(self._owl_model_id)
         cache_key = f"{target_id}::{image_path}"
         if cache_key in self._owl_feat_cache:
-            return self._owl_feat_cache[cache_key], True
+            pack = self._owl_feat_cache.pop(cache_key)
+            self._owl_feat_cache[cache_key] = pack
+            return pack, True
 
         import torch
         import torch.nn.functional as F
@@ -1044,16 +1080,17 @@ class PyTorchVisionEngine:
             "width": int(w),
             "height": int(h),
         }
-        if len(self._owl_feat_cache) >= 64:
-            self._owl_feat_cache.pop(next(iter(self._owl_feat_cache)))
-        self._owl_feat_cache[cache_key] = pack
+        if cache_features:
+            if len(self._owl_feat_cache) >= 64:
+                self._owl_feat_cache.pop(next(iter(self._owl_feat_cache)))
+            self._owl_feat_cache[cache_key] = pack
         return pack, False
 
-    def _embed_region_from_features(
-        self, feat_pack: Dict[str, Any], box_1000: List[float]
-    ) -> Tuple[np.ndarray, float, List[int]]:
+    @staticmethod
+    def _prepare_query_box_tensor(
+        feat_pack: Dict[str, Any], box_1000: List[float]
+    ) -> Tuple[Any, int, int, float]:
         import torch
-        from torchvision.ops import box_iou
 
         w = int(feat_pack["width"])
         h = int(feat_pack["height"])
@@ -1073,6 +1110,33 @@ class PyTorchVisionEngine:
             py2 = min(float(h), py1 + 2.0)
 
         query = torch.tensor([[px1, py1, px2, py2]], dtype=torch.float32) / scale
+        return query, w, h, scale
+
+    @staticmethod
+    def _matched_tensor_to_1000(
+        box_tensor: Any, w: int, h: int, scale: float
+    ) -> List[int]:
+        matched_px = (box_tensor.float() * scale).tolist()
+        mx1 = max(0.0, min(float(w - 1), float(matched_px[0])))
+        my1 = max(0.0, min(float(h - 1), float(matched_px[1])))
+        mx2 = max(mx1 + 1.0, min(float(w), float(matched_px[2])))
+        my2 = max(my1 + 1.0, min(float(h), float(matched_px[3])))
+        matched_1000 = [
+            int(min(max(round((mx1 / float(max(1, w))) * 1000.0), 0), 999)),
+            int(min(max(round((my1 / float(max(1, h))) * 1000.0), 0), 999)),
+            int(min(max(round((mx2 / float(max(1, w))) * 1000.0), 1), 1000)),
+            int(min(max(round((my2 / float(max(1, h))) * 1000.0), 1), 1000)),
+        ]
+        matched_1000[2] = max(matched_1000[0] + 1, matched_1000[2])
+        matched_1000[3] = max(matched_1000[1] + 1, matched_1000[3])
+        return matched_1000
+
+    def _embed_region_from_features(
+        self, feat_pack: Dict[str, Any], box_1000: List[float]
+    ) -> Tuple[np.ndarray, float, List[int]]:
+        from torchvision.ops import box_iou
+
+        query, w, h, scale = self._prepare_query_box_tensor(feat_pack, box_1000)
         pred_boxes = feat_pack["pred_boxes"]
         class_embeds = feat_pack["class_embeds"]
         objectness = feat_pack["objectness"]
@@ -1090,20 +1154,98 @@ class PyTorchVisionEngine:
             dists = (p_cx - q_cx) ** 2 + (p_cy - q_cy) ** 2
             best = int(dists.argmin().item())
 
-        matched_px = (pred_boxes[best].float() * scale).tolist()
-        mx1 = max(0.0, min(float(w - 1), float(matched_px[0])))
-        my1 = max(0.0, min(float(h - 1), float(matched_px[1])))
-        mx2 = max(mx1 + 1.0, min(float(w), float(matched_px[2])))
-        my2 = max(my1 + 1.0, min(float(h), float(matched_px[3])))
-        matched_1000 = [
-            int(min(max(round((mx1 / float(max(1, w))) * 1000.0), 0), 999)),
-            int(min(max(round((my1 / float(max(1, h))) * 1000.0), 0), 999)),
-            int(min(max(round((mx2 / float(max(1, w))) * 1000.0), 1), 1000)),
-            int(min(max(round((my2 / float(max(1, h))) * 1000.0), 1), 1000)),
-        ]
-        matched_1000[2] = max(matched_1000[0] + 1, matched_1000[2])
-        matched_1000[3] = max(matched_1000[1] + 1, matched_1000[3])
-        return class_embeds[best].numpy().astype(np.float32), max_iou if max_iou > 1e-6 else float(ious[best].item()), matched_1000
+        matched_1000 = self._matched_tensor_to_1000(pred_boxes[best], w, h, scale)
+        return (
+            class_embeds[best].numpy().astype(np.float32),
+            max_iou if max_iou > 1e-6 else float(ious[best].item()),
+            matched_1000,
+        )
+
+    def _embed_negative_region_from_features(
+        self,
+        feat_pack: Dict[str, Any],
+        box_1000: List[float],
+        max_vectors: int = 4,
+    ) -> Tuple[np.ndarray, float, List[int]]:
+        """Extract up to `max_vectors` diverse unit-normalized patch vectors representing a drawn negative box."""
+        import torch
+        from torchvision.ops import box_iou
+
+        query, w, h, scale = self._prepare_query_box_tensor(feat_pack, box_1000)
+        pred_boxes = feat_pack["pred_boxes"].float()
+        class_embeds = feat_pack["class_embeds"]
+        objectness = feat_pack["objectness"]
+
+        ious = box_iou(query, pred_boxes)[0]
+        max_iou = float(ious.max().item()) if len(ious) > 0 else 0.0
+        p_cx = (pred_boxes[:, 0] + pred_boxes[:, 2]) * 0.5
+        p_cy = (pred_boxes[:, 1] + pred_boxes[:, 3]) * 0.5
+        q_cx = float((query[0, 0] + query[0, 2]) * 0.5)
+        q_cy = float((query[0, 1] + query[0, 3]) * 0.5)
+
+        if max_iou > 1e-6:
+            candidates = (ious >= max_iou * 0.9).nonzero().squeeze(1)
+            best = int(candidates[objectness[candidates].argmax()].item())
+        else:
+            dists = (p_cx - q_cx) ** 2 + (p_cy - q_cy) ** 2
+            best = int(dists.argmin().item())
+
+        ix1 = torch.maximum(pred_boxes[:, 0], query[0, 0])
+        iy1 = torch.maximum(pred_boxes[:, 1], query[0, 1])
+        ix2 = torch.minimum(pred_boxes[:, 2], query[0, 2])
+        iy2 = torch.minimum(pred_boxes[:, 3], query[0, 3])
+        inter_area = (ix2 - ix1).clamp(min=0.0) * (iy2 - iy1).clamp(min=0.0)
+        pred_area = (
+            (pred_boxes[:, 2] - pred_boxes[:, 0]).clamp(min=0.0)
+            * (pred_boxes[:, 3] - pred_boxes[:, 1]).clamp(min=0.0)
+        ).clamp(min=1e-6)
+        query_area = float(
+            ((query[0, 2] - query[0, 0]) * (query[0, 3] - query[0, 1]))
+            .clamp(min=1e-6)
+            .item()
+        )
+        ioa = inter_area / pred_area
+        center_in = (
+            (p_cx >= query[0, 0])
+            & (p_cx <= query[0, 2])
+            & (p_cy >= query[0, 1])
+            & (p_cy <= query[0, 3])
+        )
+        interior_mask = center_in & (ioa >= 0.50) & (pred_area <= query_area * 1.5)
+        overlap_mask = center_in & (ious >= 0.35)
+        cand_mask = interior_mask | overlap_mask
+
+        interior_indices = interior_mask.nonzero().squeeze(1)
+        if max_iou < 0.25 and len(interior_indices) > 0:
+            anchor_idx = int(interior_indices[objectness[interior_indices].argmax()].item())
+        else:
+            anchor_idx = best
+
+        def _unit_vec(idx: int) -> np.ndarray:
+            arr = class_embeds[idx].numpy().astype(np.float32).reshape(-1)
+            nrm = float(np.linalg.norm(arr))
+            return (arr / nrm).astype(np.float32, copy=False) if nrm > 1e-12 else arr
+
+        selected: List[np.ndarray] = [_unit_vec(anchor_idx)]
+        cand_indices = cand_mask.nonzero().squeeze(1)
+        if len(cand_indices) > 0 and max_vectors > 1:
+            order = torch.argsort(objectness[cand_indices], descending=True)[:64]
+            for pos in order.tolist():
+                c_idx = int(cand_indices[pos].item())
+                if c_idx == anchor_idx:
+                    continue
+                vec = _unit_vec(c_idx)
+                if vec.size == 0:
+                    continue
+                if max(float(np.dot(vec, prev)) for prev in selected) < 0.92:
+                    selected.append(vec)
+                    if len(selected) >= max_vectors:
+                        break
+
+        mat = np.ascontiguousarray(np.stack(selected, axis=0).astype(np.float32, copy=False))
+        matched_1000 = self._matched_tensor_to_1000(pred_boxes[anchor_idx], w, h, scale)
+        reported_iou = max_iou if max_iou > 1e-6 else float(ious[anchor_idx].item())
+        return mat, reported_iou, matched_1000
 
     def _search_features_unlocked(
         self,
@@ -1131,8 +1273,17 @@ class PyTorchVisionEngine:
         w = int(feat_pack["width"])
         h = int(feat_pack["height"])
         scale = float(max(1, w, h))
+        emb_dim = int(class_embeds.shape[-1])
 
-        q = F.normalize(torch.from_numpy(np.stack(positives, axis=0)).float(), dim=-1)
+        pos_arrs = [
+            arr
+            for arr in (np.asarray(v, dtype=np.float32).reshape(-1) for v in positives)
+            if arr.shape[0] == emb_dim
+        ]
+        if not pos_arrs:
+            return [], 0.0
+
+        q = F.normalize(torch.from_numpy(np.stack(pos_arrs, axis=0)).float(), dim=-1)
         scores = class_embeds @ q.T
         best_score, _ = scores.max(dim=-1)
         if len(best_score) > 0:
@@ -1143,12 +1294,17 @@ class PyTorchVisionEngine:
             top_score = 0.0
 
         keep = (best_score >= float(threshold)) & (objectness >= float(min_objectness))
-        if negatives:
+        neg_arrs = [
+            arr
+            for arr in (np.asarray(v, dtype=np.float32).reshape(-1) for v in negatives)
+            if arr.shape[0] == emb_dim
+        ]
+        if neg_arrs:
             n = F.normalize(
-                torch.from_numpy(np.stack(negatives, axis=0)).float(), dim=-1
+                torch.from_numpy(np.stack(neg_arrs, axis=0)).float(), dim=-1
             )
             neg_max = (class_embeds @ n.T).max(dim=-1).values
-            keep &= best_score > neg_max
+            keep &= best_score > (neg_max + self._NEG_EXCLUSION_MARGIN)
 
         kept_boxes = pred_boxes[keep].float()
         kept_scores = best_score[keep]
@@ -1231,9 +1387,27 @@ class PyTorchVisionEngine:
         per_class_masked: List[torch.Tensor] = []
         raw_max_score = 0.0
         raw_max_obj: Optional[float] = None
+        emb_dim = int(class_embeds.shape[-1])
         for bucket in active_buckets:
-            pos_list = bucket["positives"]
-            neg_list = bucket.get("negatives") or []
+            pos_list = [
+                arr
+                for arr in (
+                    np.asarray(v, dtype=np.float32).reshape(-1)
+                    for v in bucket["positives"]
+                )
+                if arr.shape[0] == emb_dim
+            ]
+            if not pos_list:
+                per_class_masked.append(torch.full((len(pred_boxes),), -1.0))
+                continue
+            neg_list = [
+                arr
+                for arr in (
+                    np.asarray(v, dtype=np.float32).reshape(-1)
+                    for v in (bucket.get("negatives") or [])
+                )
+                if arr.shape[0] == emb_dim
+            ]
             q = F.normalize(
                 torch.from_numpy(np.stack(pos_list, axis=0)).float(), dim=-1
             )
@@ -1250,7 +1424,7 @@ class PyTorchVisionEngine:
                 )
                 neg_max = (class_embeds @ n.T).max(dim=-1).values
                 masked = torch.where(
-                    pos_scores > neg_max,
+                    pos_scores > (neg_max + self._NEG_EXCLUSION_MARGIN),
                     pos_scores,
                     torch.full_like(pos_scores, -1.0),
                 )
@@ -1392,6 +1566,504 @@ class PyTorchVisionEngine:
 
         return detections, f"{base_engine_tag}+{eff_sam_id}"
 
+    def _resolve_box_embeddings_unlocked(
+        self,
+        *,
+        target_owl_id: str,
+        ref_specs: List[Dict[str, Any]],
+        allowed: Optional[Set[str]],
+    ) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
+        prepared: List[Dict[str, Any]] = []
+        missing_db_keys: List[Tuple[str, str]] = []
+        missing_seen: Set[Tuple[str, str]] = set()
+
+        for spec in ref_specs:
+            img_path = Path(spec.get("imagePath") or "")
+            if not img_path.is_file():
+                continue
+            img_key = str(spec.get("imageKey") or "").strip() or aa_db.resolve_image_key(
+                spec.get("roboflowImageId"), img_path
+            )
+            valid_boxes: List[Tuple[List[float], str, str]] = []
+            for raw_box in spec.get("boxes") or []:
+                if not isinstance(raw_box, (list, tuple)) or len(raw_box) < 2:
+                    continue
+                box, lbl = raw_box[0], raw_box[1]
+                if not isinstance(box, (list, tuple)) or len(box) != 4:
+                    continue
+                clean_lbl = (str(lbl) if lbl is not None else "").strip() or "object"
+                if allowed is not None and clean_lbl.lower() not in allowed:
+                    continue
+                b_key = aa_db.canonical_bbox_key(box)
+                valid_boxes.append((list(box), clean_lbl, b_key))
+                ram_key = (target_owl_id, img_key, b_key)
+                if ram_key not in self._owl_box_embed_cache:
+                    db_pair = (img_key, b_key)
+                    if db_pair not in missing_seen:
+                        missing_seen.add(db_pair)
+                        missing_db_keys.append(db_pair)
+            if valid_boxes:
+                prepared.append(
+                    {
+                        "itemId": str(spec.get("itemId") or "").strip(),
+                        "imagePath": img_path,
+                        "imageKey": img_key,
+                        "roboflowImageId": str(spec.get("roboflowImageId") or "").strip(),
+                        "filename": str(spec.get("filename") or img_path.name),
+                        "boxes": valid_boxes,
+                    }
+                )
+
+        if missing_db_keys:
+            db_hits = aa_db.get_vit_box_embeddings(target_owl_id, missing_db_keys)
+            for (img_k, b_k), vec in db_hits.items():
+                self._cache_box_embed_unlocked((target_owl_id, img_k, b_k), vec)
+
+        resolved_specs: List[Dict[str, Any]] = []
+        new_db_rows: List[Tuple[str, str, str, int, bytes, float]] = []
+        reused_boxes = 0
+        reused_images = 0
+        newly_embedded_boxes = 0
+        newly_embedded_images = 0
+
+        for item_spec in prepared:
+            img_path = item_spec["imagePath"]
+            img_key = item_spec["imageKey"]
+            spec_boxes = item_spec["boxes"]
+            all_cached = all(
+                (target_owl_id, img_key, b_k) in self._owl_box_embed_cache
+                for _, _, b_k in spec_boxes
+            )
+            feat_pack: Optional[Dict[str, Any]] = None
+            if all_cached:
+                reused_images += 1
+            else:
+                feat_pack, _ = self._extract_owlv2_features_unlocked(
+                    img_path, cache_features=True
+                )
+                newly_embedded_images += 1
+
+            resolved_boxes: List[Tuple[List[float], str, np.ndarray, str]] = []
+            for box_1000, clean_lbl, b_key in spec_boxes:
+                ram_key = (target_owl_id, img_key, b_key)
+                cached_vec = self._owl_box_embed_cache.get(ram_key)
+                if cached_vec is not None:
+                    self._cache_box_embed_unlocked(ram_key, cached_vec)
+                    emb = cached_vec
+                    reused_boxes += 1
+                else:
+                    assert feat_pack is not None
+                    emb, matched_iou, _ = self._embed_region_from_features(
+                        feat_pack, list(box_1000)
+                    )
+                    emb = np.asarray(emb, dtype=np.float32).reshape(-1)
+                    norm = float(np.linalg.norm(emb))
+                    if norm > 1e-12:
+                        emb = (emb / norm).astype(np.float32, copy=False)
+                    self._cache_box_embed_unlocked(ram_key, emb)
+                    new_db_rows.append(
+                        (
+                            target_owl_id,
+                            img_key,
+                            b_key,
+                            int(emb.shape[0]),
+                            np.ascontiguousarray(emb).tobytes(),
+                            float(matched_iou),
+                        )
+                    )
+                    newly_embedded_boxes += 1
+                resolved_boxes.append((box_1000, clean_lbl, emb, b_key))
+
+            if resolved_boxes:
+                resolved_specs.append(
+                    {
+                        "itemId": item_spec["itemId"],
+                        "imagePath": str(img_path),
+                        "imageKey": img_key,
+                        "roboflowImageId": item_spec["roboflowImageId"],
+                        "filename": item_spec["filename"],
+                        "boxes": resolved_boxes,
+                    }
+                )
+
+        if new_db_rows:
+            aa_db.upsert_vit_box_embeddings(new_db_rows)
+
+        return resolved_specs, {
+            "reusedBoxes": reused_boxes,
+            "reusedImages": reused_images,
+            "newlyEmbeddedBoxes": newly_embedded_boxes,
+            "newlyEmbeddedImages": newly_embedded_images,
+        }
+
+    def _resolve_neg_embeddings_unlocked(
+        self,
+        *,
+        target_owl_id: str,
+        neg_specs: List[Dict[str, Any]],
+        allowed: Optional[Set[str]],
+    ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+        prepared: List[Dict[str, Any]] = []
+        missing_db_keys: List[Tuple[str, str]] = []
+        missing_seen: Set[Tuple[str, str]] = set()
+
+        for spec in neg_specs:
+            img_path = Path(spec.get("imagePath") or "")
+            if not img_path.is_file():
+                continue
+            box = spec.get("bbox_2d") or spec.get("bbox1000")
+            if not isinstance(box, (list, tuple)) or len(box) != 4:
+                continue
+            clean_lbl = str(spec.get("label") or "object").strip() or "object"
+            if allowed is not None and clean_lbl.lower() not in allowed:
+                continue
+            img_key = str(spec.get("imageKey") or "").strip() or aa_db.resolve_image_key(
+                spec.get("roboflowImageId"), img_path
+            )
+            neg_b_key = f"neg:{aa_db.canonical_bbox_key(box)}"
+            ram_key = (target_owl_id, img_key, neg_b_key)
+            if ram_key not in self._owl_neg_embed_cache:
+                db_pair = (img_key, neg_b_key)
+                if db_pair not in missing_seen:
+                    missing_seen.add(db_pair)
+                    missing_db_keys.append(db_pair)
+            prepared.append(
+                {
+                    "negId": str(spec.get("negId") or spec.get("id") or "").strip(),
+                    "itemId": str(spec.get("itemId") or "").strip(),
+                    "imagePath": img_path,
+                    "imageKey": img_key,
+                    "roboflowImageId": str(spec.get("roboflowImageId") or "").strip(),
+                    "filename": str(spec.get("filename") or img_path.name),
+                    "label": clean_lbl,
+                    "bbox1000": [float(v) for v in box],
+                    "bboxKey": neg_b_key,
+                }
+            )
+
+        if missing_db_keys:
+            db_hits = aa_db.get_vit_box_embedding_matrix(target_owl_id, missing_db_keys)
+            for (img_k, b_k), mat in db_hits.items():
+                self._cache_neg_embed_unlocked((target_owl_id, img_k, b_k), mat)
+
+        resolved_specs: List[Dict[str, Any]] = []
+        new_db_rows: List[Tuple[str, str, str, int, bytes, float]] = []
+        reused_boxes = 0
+        reused_images = 0
+        newly_embedded_boxes = 0
+        newly_embedded_images = 0
+        last_matched_iou: Optional[float] = None
+        last_matched_box: Optional[List[int]] = None
+
+        for item_spec in prepared:
+            img_path = item_spec["imagePath"]
+            img_key = item_spec["imageKey"]
+            neg_b_key = item_spec["bboxKey"]
+            ram_key = (target_owl_id, img_key, neg_b_key)
+            cached_mat = self._owl_neg_embed_cache.get(ram_key)
+            if cached_mat is not None and cached_mat.ndim == 2 and cached_mat.shape[0] > 0:
+                self._cache_neg_embed_unlocked(ram_key, cached_mat)
+                mat = cached_mat
+                reused_boxes += 1
+                reused_images += 1
+            else:
+                feat_pack, feat_cached = self._extract_owlv2_features_unlocked(
+                    img_path, cache_features=True
+                )
+                if not feat_cached:
+                    newly_embedded_images += 1
+                else:
+                    reused_images += 1
+                mat, matched_iou, matched_box = self._embed_negative_region_from_features(
+                    feat_pack, list(item_spec["bbox1000"])
+                )
+                last_matched_iou = round(float(matched_iou), 4)
+                last_matched_box = matched_box
+                self._cache_neg_embed_unlocked(ram_key, mat)
+                new_db_rows.append(
+                    (
+                        target_owl_id,
+                        img_key,
+                        neg_b_key,
+                        int(mat.shape[1]),
+                        np.ascontiguousarray(mat).tobytes(),
+                        float(matched_iou),
+                    )
+                )
+                newly_embedded_boxes += 1
+
+            vectors = [np.asarray(mat[i], dtype=np.float32).reshape(-1) for i in range(mat.shape[0])]
+            resolved_specs.append(
+                {
+                    "negId": item_spec["negId"],
+                    "itemId": item_spec["itemId"],
+                    "imagePath": str(img_path),
+                    "imageKey": img_key,
+                    "roboflowImageId": item_spec["roboflowImageId"],
+                    "filename": item_spec["filename"],
+                    "label": item_spec["label"],
+                    "bbox1000": item_spec["bbox1000"],
+                    "bboxKey": neg_b_key,
+                    "vectors": vectors,
+                    "matchedIou": last_matched_iou,
+                    "matchedBox": last_matched_box,
+                }
+            )
+
+        if new_db_rows:
+            aa_db.upsert_vit_box_embeddings(new_db_rows)
+
+        return resolved_specs, {
+            "reusedBoxes": reused_boxes,
+            "reusedImages": reused_images,
+            "newlyEmbeddedBoxes": newly_embedded_boxes,
+            "newlyEmbeddedImages": newly_embedded_images,
+            "lastMatchedIou": last_matched_iou,
+            "lastMatchedBox": last_matched_box,
+        }
+
+    def _rebuild_session_classes_unlocked(self, session: Dict[str, Any]) -> None:
+        classes_map: Dict[str, Dict[str, Any]] = {}
+        seen_pairs_by_cls: Dict[str, Set[Tuple[str, str]]] = {}
+        seen_neg_keys_by_cls: Dict[str, Set[Tuple[str, str, int]]] = {}
+        ref_items_set: Set[str] = set()
+
+        def _ensure_bucket(cls_key: str, label: str) -> Dict[str, Any]:
+            return classes_map.setdefault(
+                cls_key,
+                {
+                    "label": label,
+                    "positives": [],
+                    "negatives": [],
+                    "imagePaths": set(),
+                    "meta": [],
+                    "negMeta": [],
+                    "negBoxKeys": set(),
+                },
+            )
+
+        def _append_neg_vector(
+            ck: str,
+            bucket: Dict[str, Any],
+            vec: np.ndarray,
+            meta: Dict[str, Any],
+            box_fallback_key: str,
+        ) -> None:
+            arr = np.asarray(vec, dtype=np.float32).reshape(-1)
+            if arr.size == 0:
+                return
+            seen_neg = seen_neg_keys_by_cls.setdefault(ck, set())
+            ik = str(meta.get("imageKey") or "").strip()
+            bk = str(meta.get("bboxKey") or "").strip()
+            sub_idx = int(meta.get("subIdx") if meta.get("subIdx") is not None else 0)
+            if ik and bk:
+                triple = (ik, bk, sub_idx)
+                if triple in seen_neg:
+                    return
+                seen_neg.add(triple)
+                bucket.setdefault("negBoxKeys", set()).add(f"{ik}::{bk}")
+            else:
+                bucket.setdefault("negBoxKeys", set()).add(box_fallback_key)
+            bucket["negatives"].append(arr)
+            bucket.setdefault("negMeta", []).append(meta)
+
+        # Layer 1: Optional loaded 1-slot previous class references (+ carried negatives)
+        prev_entries = session.get("prevClassEntries") or {}
+        for ck, pentry in prev_entries.items():
+            clean_lbl = str(pentry.get("label") or ck or "object").strip() or "object"
+            cls_key = clean_lbl.lower()
+            vecs = pentry.get("vectors") or []
+            metas = pentry.get("meta") or []
+            neg_vecs = pentry.get("negVectors") or []
+            neg_metas = pentry.get("negMeta") or []
+            if not vecs and not neg_vecs:
+                continue
+            bucket = _ensure_bucket(cls_key, clean_lbl)
+            seen = seen_pairs_by_cls.setdefault(cls_key, set())
+            for idx, vec in enumerate(vecs):
+                arr = np.asarray(vec, dtype=np.float32).reshape(-1)
+                if arr.size == 0:
+                    continue
+                meta = (
+                    dict(metas[idx])
+                    if idx < len(metas) and isinstance(metas[idx], dict)
+                    else {}
+                )
+                ik = str(meta.get("imageKey") or "").strip()
+                bk = str(meta.get("bboxKey") or "").strip()
+                if ik and bk:
+                    if (ik, bk) in seen:
+                        continue
+                    seen.add((ik, bk))
+                bucket["positives"].append(arr)
+                bucket["meta"].append(meta)
+                frame_marker = (
+                    ik
+                    or str(meta.get("itemId") or "").strip()
+                    or str(meta.get("filename") or "").strip()
+                    or f"prev:{cls_key}:{idx}"
+                )
+                bucket["imagePaths"].add(frame_marker)
+                session["label"] = clean_lbl
+
+            for idx, nvec in enumerate(neg_vecs):
+                nmeta = (
+                    dict(neg_metas[idx])
+                    if idx < len(neg_metas) and isinstance(neg_metas[idx], dict)
+                    else {}
+                )
+                _append_neg_vector(
+                    cls_key,
+                    bucket,
+                    nvec,
+                    nmeta,
+                    box_fallback_key=f"prevneg:{cls_key}:{idx}",
+                )
+
+        # Layer 2a: Current job ViT Reference Pool (positives)
+        for spec in session.get("refSpecs") or []:
+            img_path = str(spec.get("imagePath") or "")
+            img_key = str(spec.get("imageKey") or "")
+            item_id = str(spec.get("itemId") or "").strip()
+            filename = str(spec.get("filename") or "")
+            item_added = False
+            for raw_entry in spec.get("boxes") or []:
+                if len(raw_entry) < 3:
+                    continue
+                box_1000, clean_lbl, emb = raw_entry[0], raw_entry[1], raw_entry[2]
+                b_key = (
+                    str(raw_entry[3])
+                    if len(raw_entry) >= 4
+                    else aa_db.canonical_bbox_key(box_1000)
+                )
+                cls_key = str(clean_lbl).lower()
+                bucket = _ensure_bucket(cls_key, str(clean_lbl))
+                seen = seen_pairs_by_cls.setdefault(cls_key, set())
+                pair = (img_key, b_key)
+                item_added = True
+                if img_key and b_key and pair in seen:
+                    bucket["imagePaths"].add(img_key or img_path)
+                    continue
+                if img_key and b_key:
+                    seen.add(pair)
+                bucket["positives"].append(np.asarray(emb, dtype=np.float32).reshape(-1))
+                bucket["meta"].append(
+                    {
+                        "itemId": item_id,
+                        "imageKey": img_key,
+                        "bboxKey": b_key,
+                        "filename": filename,
+                    }
+                )
+                bucket["imagePaths"].add(img_key or img_path)
+                session["label"] = str(clean_lbl)
+            if item_added and item_id:
+                ref_items_set.add(item_id)
+
+        # Layer 2b: Persisted Hard Negatives in ViT Reference Pool
+        for n_idx, nspec in enumerate(session.get("negSpecs") or []):
+            vecs = nspec.get("vectors") or []
+            if not vecs:
+                continue
+            clean_lbl = str(nspec.get("label") or "object").strip() or "object"
+            cls_key = clean_lbl.lower()
+            neg_id = str(nspec.get("negId") or f"neg:{n_idx}")
+            img_key = str(nspec.get("imageKey") or "")
+            b_key = str(nspec.get("bboxKey") or "")
+            item_id = str(nspec.get("itemId") or "")
+            filename = str(nspec.get("filename") or "")
+
+            if cls_key in classes_map and classes_map[cls_key].get("positives"):
+                target_keys = [cls_key]
+            elif len(classes_map) == 1:
+                target_keys = [next(iter(classes_map.keys()))]
+            elif any(b.get("positives") for b in classes_map.values()):
+                target_keys = [ck for ck, b in classes_map.items() if b.get("positives")]
+            else:
+                _ensure_bucket(cls_key, clean_lbl)
+                target_keys = [cls_key]
+
+            for tck in target_keys:
+                tbucket = classes_map[tck]
+                for sub_idx, vec in enumerate(vecs):
+                    meta = {
+                        "negId": neg_id,
+                        "itemId": item_id,
+                        "imageKey": img_key,
+                        "bboxKey": b_key,
+                        "subIdx": sub_idx,
+                        "filename": filename,
+                    }
+                    _append_neg_vector(
+                        tck,
+                        tbucket,
+                        vec,
+                        meta,
+                        box_fallback_key=f"poolneg:{neg_id}",
+                    )
+
+        # Layer 3: Canvas drawn exemplars (+/-)
+        for d_idx, entry in enumerate(session.get("drawnStack") or []):
+            clean_lbl = str(entry.get("label") or "object")
+            cls_key = clean_lbl.lower()
+            polarity = str(entry.get("polarity") or "positive")
+            img_path = str(entry.get("imagePath") or "")
+            box_1000 = entry.get("bbox1000")
+            meta = dict(entry.get("meta") or {})
+            if not meta and img_path and isinstance(box_1000, (list, tuple)) and len(box_1000) == 4:
+                b_prefix = "neg:" if polarity == "negative" else ""
+                meta = {
+                    "itemId": "",
+                    "imageKey": img_path,
+                    "bboxKey": f"{b_prefix}{aa_db.canonical_bbox_key(box_1000)}",
+                    "filename": Path(img_path).name,
+                }
+
+            target_cls_keys: List[str] = []
+            if polarity == "negative":
+                neg_vecs = entry.get("embeddings") or (
+                    [entry["embedding"]] if entry.get("embedding") is not None else []
+                )
+                if not neg_vecs:
+                    continue
+                if cls_key in classes_map and classes_map[cls_key].get("positives"):
+                    target_cls_keys = [cls_key]
+                elif len(classes_map) == 1:
+                    target_cls_keys = [next(iter(classes_map.keys()))]
+                elif any(b.get("positives") for b in classes_map.values()):
+                    target_cls_keys = [ck for ck, b in classes_map.items() if b.get("positives")]
+                else:
+                    _ensure_bucket(cls_key, clean_lbl)
+                    target_cls_keys = [cls_key]
+                for tck in target_cls_keys:
+                    tbucket = classes_map[tck]
+                    for sub_idx, nvec in enumerate(neg_vecs):
+                        nmeta = dict(meta)
+                        nmeta["subIdx"] = sub_idx
+                        _append_neg_vector(
+                            tck,
+                            tbucket,
+                            nvec,
+                            nmeta,
+                            box_fallback_key=f"drawnneg:{entry.get('exemplarId') or d_idx}",
+                        )
+            else:
+                emb = entry.get("embedding")
+                if emb is None:
+                    continue
+                bucket = _ensure_bucket(cls_key, clean_lbl)
+                bucket["positives"].append(np.asarray(emb, dtype=np.float32).reshape(-1))
+                bucket["meta"].append(meta)
+                if img_path:
+                    bucket["imagePaths"].add(img_path)
+                session["label"] = clean_lbl
+                target_cls_keys.append(cls_key)
+            if target_cls_keys:
+                entry["clsKeys"] = target_cls_keys
+
+        session["classes"] = classes_map
+        session["refItemIds"] = ref_items_set
+
     def _ensure_session_owl_model_unlocked(
         self, session: Dict[str, Any], target_owl_id: str
     ) -> None:
@@ -1402,110 +2074,141 @@ class PyTorchVisionEngine:
         had_pos, had_neg = self._session_counts_unlocked(session)
         had_redo = len(session.get("drawnRedoStack") or []) > 0
 
-        ref_specs = list(session.get("refSpecs") or [])
+        # Previous-model class vectors have incompatible dimensions; drop loaded prev layer on model switch
+        session["prevClassEntries"] = {}
+
+        old_specs = list(session.get("refSpecs") or [])
+        old_neg_specs = list(session.get("negSpecs") or [])
         drawn_stack = list(session.get("drawnStack") or [])
         drawn_redo = list(session.get("drawnRedoStack") or [])
 
-        classes_map: Dict[str, Dict[str, Any]] = {}
-        ref_items_set: set[str] = set()
-
-        for spec in ref_specs:
-            img_path = Path(spec.get("imagePath") or "")
-            if not img_path.is_file():
-                continue
-            boxes = spec.get("boxes") or []
-            if not boxes:
-                continue
-            feat_pack, _ = self._extract_owlv2_features_unlocked(img_path)
-            item_id = str(spec.get("itemId") or "").strip()
-            item_added = False
-            for box_1000, clean_lbl in boxes:
-                cls_key = clean_lbl.lower()
-                emb, _, _ = self._embed_region_from_features(feat_pack, list(box_1000))
-                bucket = classes_map.setdefault(
-                    cls_key,
+        re_input_specs: List[Dict[str, Any]] = []
+        for spec in old_specs:
+            raw_boxes = [
+                (list(b[0]), str(b[1]))
+                for b in (spec.get("boxes") or [])
+                if isinstance(b, (list, tuple)) and len(b) >= 2
+            ]
+            if raw_boxes:
+                re_input_specs.append(
                     {
-                        "label": clean_lbl,
-                        "positives": [],
-                        "negatives": [],
-                        "imagePaths": set(),
-                    },
+                        "itemId": spec.get("itemId") or "",
+                        "imagePath": spec.get("imagePath") or "",
+                        "imageKey": spec.get("imageKey") or "",
+                        "roboflowImageId": spec.get("roboflowImageId") or "",
+                        "filename": spec.get("filename") or "",
+                        "boxes": raw_boxes,
+                    }
                 )
-                bucket["positives"].append(emb)
-                bucket["imagePaths"].add(str(img_path))
-                session["label"] = clean_lbl
-                item_added = True
-            if item_added and item_id:
-                ref_items_set.add(item_id)
 
-        new_drawn_stack: List[Dict[str, Any]] = []
-        for entry in drawn_stack:
-            img_path = Path(entry.get("imagePath") or "")
-            box_1000 = entry.get("bbox1000")
-            if not img_path.is_file() or not box_1000 or len(box_1000) != 4:
-                continue
-            feat_pack, _ = self._extract_owlv2_features_unlocked(img_path)
-            emb, _, _ = self._embed_region_from_features(feat_pack, list(box_1000))
-            clean_lbl = str(entry.get("label") or "object")
-            polarity = str(entry.get("polarity") or "positive")
-            target_cls_keys: List[str] = []
-            if polarity == "negative":
-                cls_key = clean_lbl.lower()
-                if cls_key in classes_map and classes_map[cls_key].get("positives"):
-                    classes_map[cls_key]["negatives"].append(emb)
-                    target_cls_keys.append(cls_key)
-                elif len(classes_map) == 1:
-                    only_key = next(iter(classes_map.keys()))
-                    classes_map[only_key]["negatives"].append(emb)
-                    target_cls_keys.append(only_key)
+        resolved_specs, _ = self._resolve_box_embeddings_unlocked(
+            target_owl_id=target_owl_id,
+            ref_specs=re_input_specs,
+            allowed=None,
+        )
+
+        re_neg_specs = [
+            {
+                "negId": s.get("negId") or "",
+                "itemId": s.get("itemId") or "",
+                "imagePath": s.get("imagePath") or "",
+                "imageKey": s.get("imageKey") or "",
+                "roboflowImageId": s.get("roboflowImageId") or "",
+                "filename": s.get("filename") or "",
+                "label": s.get("label") or "object",
+                "bbox_2d": list(s.get("bbox1000") or []),
+            }
+            for s in old_neg_specs
+            if s.get("bbox1000") and len(s.get("bbox1000") or []) == 4
+        ]
+        resolved_negs, _ = self._resolve_neg_embeddings_unlocked(
+            target_owl_id=target_owl_id,
+            neg_specs=re_neg_specs,
+            allowed=None,
+        )
+
+        def _reembed_drawn_list(entries: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+            rebuilt: List[Dict[str, Any]] = []
+            for entry in entries:
+                img_path = Path(entry.get("imagePath") or "")
+                box_1000 = entry.get("bbox1000")
+                if not img_path.is_file() or not box_1000 or len(box_1000) != 4:
+                    continue
+                feat_pack, _ = self._extract_owlv2_features_unlocked(
+                    img_path, cache_features=True
+                )
+                updated_entry = dict(entry)
+                if entry.get("polarity") == "negative":
+                    mat, _, _ = self._embed_negative_region_from_features(
+                        feat_pack, list(box_1000)
+                    )
+                    vecs = [np.asarray(mat[i], dtype=np.float32).reshape(-1) for i in range(mat.shape[0])]
+                    updated_entry["embeddings"] = vecs
+                    updated_entry["embedding"] = vecs[0]
                 else:
-                    for ck, b in classes_map.items():
-                        if b.get("positives"):
-                            b["negatives"].append(emb)
-                            target_cls_keys.append(ck)
-            else:
-                cls_key = clean_lbl.lower()
-                bucket = classes_map.setdefault(
-                    cls_key,
-                    {
-                        "label": clean_lbl,
-                        "positives": [],
-                        "negatives": [],
-                        "imagePaths": set(),
-                    },
-                )
-                bucket["positives"].append(emb)
-                bucket["imagePaths"].add(str(img_path))
-                session["label"] = clean_lbl
-                target_cls_keys.append(cls_key)
-            updated_entry = dict(entry)
-            updated_entry["embedding"] = emb
-            updated_entry["clsKeys"] = target_cls_keys or list(entry.get("clsKeys") or [])
-            new_drawn_stack.append(updated_entry)
+                    emb, _, _ = self._embed_region_from_features(feat_pack, list(box_1000))
+                    updated_entry["embedding"] = np.asarray(emb, dtype=np.float32).reshape(-1)
+                rebuilt.append(updated_entry)
+            return rebuilt
 
-        new_drawn_redo: List[Dict[str, Any]] = []
-        for entry in drawn_redo:
-            img_path = Path(entry.get("imagePath") or "")
-            box_1000 = entry.get("bbox1000")
-            if not img_path.is_file() or not box_1000 or len(box_1000) != 4:
-                continue
-            feat_pack, _ = self._extract_owlv2_features_unlocked(img_path)
-            emb, _, _ = self._embed_region_from_features(feat_pack, list(box_1000))
-            updated_entry = dict(entry)
-            updated_entry["embedding"] = emb
-            new_drawn_redo.append(updated_entry)
+        new_drawn_stack = _reembed_drawn_list(drawn_stack)
+        new_drawn_redo = _reembed_drawn_list(drawn_redo)
 
-        session["classes"] = classes_map
-        session["refItemIds"] = ref_items_set
+        session["refSpecs"] = resolved_specs
+        session["negSpecs"] = resolved_negs
         session["drawnStack"] = new_drawn_stack
         session["drawnRedoStack"] = new_drawn_redo
         session["owlModelId"] = target_owl_id
+        self._rebuild_session_classes_unlocked(session)
 
         new_pos, new_neg = self._session_counts_unlocked(session)
         if (had_pos or had_neg or had_redo) and new_pos == 0 and new_neg == 0 and not new_drawn_redo:
             raise KeyError(
                 "Visual query model changed; please re-index references or draw exemplars again."
             )
+
+    def get_session_class_vectors(
+        self, query_id: str, target_classes: Optional[List[str]] = None
+    ) -> Tuple[str, Dict[str, Dict[str, Any]]]:
+        with _PT_LOCK:
+            qid = (query_id or "").strip()
+            session = self._owl_visual_queries.get(qid)
+            if not session:
+                return aa_config.resolve_owlv2_model_id(self._owl_model_id), {}
+            owl_id = str(session.get("owlModelId") or self._owl_model_id)
+            filtered = self._filter_class_buckets(
+                session.get("classes") or {}, target_classes
+            )
+            out: Dict[str, Dict[str, Any]] = {}
+            for ck, bucket in filtered.items():
+                vecs = [
+                    np.asarray(v, dtype=np.float32).copy()
+                    for v in (bucket.get("positives") or [])
+                ]
+                if not vecs:
+                    continue
+                metas = list(bucket.get("meta") or [])
+                clean_meta = [
+                    dict(metas[i]) if i < len(metas) and isinstance(metas[i], dict) else {}
+                    for i in range(len(vecs))
+                ]
+                neg_vecs = [
+                    np.asarray(v, dtype=np.float32).copy()
+                    for v in (bucket.get("negatives") or [])
+                ]
+                neg_metas = list(bucket.get("negMeta") or [])
+                clean_neg_meta = [
+                    dict(neg_metas[i]) if i < len(neg_metas) and isinstance(neg_metas[i], dict) else {}
+                    for i in range(len(neg_vecs))
+                ]
+                out[ck] = {
+                    "label": str(bucket.get("label") or ck or "object"),
+                    "vectors": vecs,
+                    "meta": clean_meta,
+                    "negVectors": neg_vecs,
+                    "negMeta": clean_neg_meta,
+                }
+            return owl_id, out
 
     def build_visual_ref_bank(
         self,
@@ -1514,6 +2217,7 @@ class PyTorchVisionEngine:
         replace: bool = True,
         owl_model_id: Optional[str] = None,
         ref_specs: List[Dict[str, Any]],
+        neg_specs: Optional[List[Dict[str, Any]]] = None,
         target_classes: Optional[List[str]] = None,
         search_image_path: Optional[Path] = None,
         threshold: float = 0.65,
@@ -1522,6 +2226,9 @@ class PyTorchVisionEngine:
         use_sam_masks: bool = False,
         sam_refiner_id: str = "sam2.1-s",
         complexity: float = 0.5,
+        previous_class_entries: Optional[Dict[str, Dict[str, Any]]] = None,
+        preserve_drawn: bool = True,
+        preserve_previous: bool = False,
     ) -> Dict[str, Any]:
         allowed = self._normalize_target_classes(target_classes)
         if allowed is not None and not allowed:
@@ -1541,65 +2248,79 @@ class PyTorchVisionEngine:
                     self._owl_visual_queries.pop(next(iter(self._owl_visual_queries)))
                 qid = f"vq-{uuid.uuid4().hex[:10]}"
                 self._owl_visual_queries[qid] = self._new_visual_query_session(target_owl_id)
+                if previous_class_entries is not None:
+                    self._owl_visual_queries[qid]["prevClassEntries"] = dict(
+                        previous_class_entries
+                    )
             elif replace:
-                self._owl_visual_queries[qid] = self._new_visual_query_session(target_owl_id)
+                old_drawn = (
+                    list(existing.get("drawnStack") or [])
+                    if (preserve_drawn and existing and existing.get("owlModelId") == target_owl_id)
+                    else []
+                )
+                old_redo = (
+                    list(existing.get("drawnRedoStack") or [])
+                    if (preserve_drawn and existing and existing.get("owlModelId") == target_owl_id)
+                    else []
+                )
+                old_prev = (
+                    dict(existing.get("prevClassEntries") or {})
+                    if (
+                        preserve_previous
+                        and previous_class_entries is None
+                        and existing
+                        and existing.get("owlModelId") == target_owl_id
+                    )
+                    else {}
+                )
+                fresh = self._new_visual_query_session(target_owl_id)
+                fresh["drawnStack"] = old_drawn
+                fresh["drawnRedoStack"] = old_redo
+                fresh["prevClassEntries"] = (
+                    dict(previous_class_entries)
+                    if previous_class_entries is not None
+                    else old_prev
+                )
+                self._owl_visual_queries[qid] = fresh
             else:
                 self._ensure_session_owl_model_unlocked(
                     self._owl_visual_queries[qid], target_owl_id
                 )
+                if previous_class_entries is not None:
+                    self._owl_visual_queries[qid]["prevClassEntries"] = dict(
+                        previous_class_entries
+                    )
 
             session = self._owl_visual_queries[qid]
+            resolved_specs, cache_stats = self._resolve_box_embeddings_unlocked(
+                target_owl_id=target_owl_id,
+                ref_specs=ref_specs,
+                allowed=allowed,
+            )
+            resolved_negs, neg_cache_stats = self._resolve_neg_embeddings_unlocked(
+                target_owl_id=target_owl_id,
+                neg_specs=neg_specs or [],
+                allowed=allowed,
+            )
+            if replace:
+                session["refSpecs"] = resolved_specs
+                session["negSpecs"] = resolved_negs
+            else:
+                session.setdefault("refSpecs", []).extend(resolved_specs)
+                existing_negs = session.setdefault("negSpecs", [])
+                seen_neg_ids = {
+                    (s.get("negId") or "", s.get("imageKey") or "", s.get("bboxKey") or "")
+                    for s in existing_negs
+                }
+                for ns in resolved_negs:
+                    key = (ns.get("negId") or "", ns.get("imageKey") or "", ns.get("bboxKey") or "")
+                    if key not in seen_neg_ids:
+                        existing_negs.append(ns)
+                        seen_neg_ids.add(key)
+
+            self._rebuild_session_classes_unlocked(session)
             classes_map = session["classes"]
-            ref_items_set = session.setdefault("refItemIds", set())
-            stored_specs = session.setdefault("refSpecs", [])
-
-            for spec in ref_specs:
-                img_path = Path(spec["imagePath"])
-                if not img_path.is_file():
-                    continue
-                boxes = spec.get("boxes") or []
-                valid_boxes = [
-                    (list(box), (lbl or "").strip() or "object")
-                    for box, lbl in boxes
-                    if isinstance(box, (list, tuple))
-                    and len(box) == 4
-                    and (
-                        allowed is None
-                        or ((lbl or "").strip() or "object").lower() in allowed
-                    )
-                ]
-                if not valid_boxes:
-                    continue
-
-                feat_pack, _ = self._extract_owlv2_features_unlocked(img_path)
-                item_id = str(spec.get("itemId") or "").strip()
-                item_added = False
-                for box_1000, clean_lbl in valid_boxes:
-                    cls_key = clean_lbl.lower()
-                    emb, _, _ = self._embed_region_from_features(feat_pack, list(box_1000))
-                    bucket = classes_map.setdefault(
-                        cls_key,
-                        {
-                            "label": clean_lbl,
-                            "positives": [],
-                            "negatives": [],
-                            "imagePaths": set(),
-                        },
-                    )
-                    bucket["positives"].append(emb)
-                    bucket["imagePaths"].add(str(img_path))
-                    session["label"] = clean_lbl
-                    item_added = True
-                if item_added:
-                    stored_specs.append(
-                        {
-                            "itemId": item_id,
-                            "imagePath": str(img_path),
-                            "boxes": valid_boxes,
-                        }
-                    )
-                    if item_id:
-                        ref_items_set.add(item_id)
+            ref_items_set = session.get("refItemIds") or set()
 
             pos_cnt, neg_cnt = self._session_counts_unlocked(session, target_classes)
             if pos_cnt == 0:
@@ -1617,7 +2338,9 @@ class PyTorchVisionEngine:
             engine_used = self._owl_short_tag(target_owl_id, embed=True)
             if search_image_path and Path(search_image_path).is_file():
                 s_path = Path(search_image_path)
-                s_pack, _ = self._extract_owlv2_features_unlocked(s_path)
+                s_pack, _ = self._extract_owlv2_features_unlocked(
+                    s_path, cache_features=True
+                )
                 dets, top_score = self._search_multiclass_features_unlocked(
                     feat_pack=s_pack,
                     class_buckets=classes_map,
@@ -1638,6 +2361,30 @@ class PyTorchVisionEngine:
                         base_engine_tag=engine_used,
                     )
 
+            prev_map = self._filter_class_buckets(
+                session.get("prevClassEntries") or {}, target_classes
+            )
+            prev_count = sum(len(v.get("vectors") or []) for v in prev_map.values())
+            prev_neg_box_keys: Set[Tuple[str, str]] = set()
+            prev_neg_fallback = 0
+            for ck_prev, v in prev_map.items():
+                nvecs = v.get("negVectors") or []
+                nmetas = v.get("negMeta") or []
+                for nidx in range(len(nvecs)):
+                    nm = nmetas[nidx] if nidx < len(nmetas) and isinstance(nmetas[nidx], dict) else {}
+                    ik = str(nm.get("imageKey") or "").strip()
+                    bk = str(nm.get("bboxKey") or "").strip()
+                    if ik and bk:
+                        prev_neg_box_keys.add((ik, bk))
+                    else:
+                        prev_neg_fallback += 1
+            prev_neg_count = len(prev_neg_box_keys) + prev_neg_fallback
+            prev_classes_loaded = [
+                str(v.get("label") or ck)
+                for ck, v in sorted(prev_map.items(), key=lambda kv: kv[0])
+                if v.get("vectors")
+            ]
+
             summaries = self._session_class_summaries_unlocked(session, target_classes)
             latency_s = round(time.perf_counter() - t0, 3)
             return {
@@ -1652,6 +2399,268 @@ class PyTorchVisionEngine:
                 "topScore": top_score,
                 "topObjectness": top_obj,
                 "latencySec": latency_s,
+                "engineUsed": engine_used,
+                "reusedCachedBoxes": cache_stats["reusedBoxes"] + neg_cache_stats["reusedBoxes"],
+                "reusedCachedImages": cache_stats["reusedImages"],
+                "newlyEmbeddedBoxes": cache_stats["newlyEmbeddedBoxes"] + neg_cache_stats["newlyEmbeddedBoxes"],
+                "newlyEmbeddedImages": cache_stats["newlyEmbeddedImages"],
+                "previousExemplarsCount": prev_count,
+                "previousNegativesCount": prev_neg_count,
+                "previousClassesLoaded": prev_classes_loaded,
+            }
+
+    def embed_and_add_pool_negative(
+        self,
+        *,
+        query_id: Optional[str],
+        neg_spec: Dict[str, Any],
+        owl_model_id: Optional[str] = None,
+        target_classes: Optional[List[str]] = None,
+        search_image_path: Optional[Path] = None,
+        threshold: float = 0.65,
+        min_objectness: float = 0.01,
+        nms_iou: float = 0.30,
+        use_sam_masks: bool = False,
+        sam_refiner_id: str = "sam2.1-s",
+        complexity: float = 0.5,
+    ) -> Dict[str, Any]:
+        """Embed a persisted hard negative box, attach to active session (if any), and re-search current frame."""
+        mlx_engine.unload()
+
+        with _PT_LOCK:
+            t0 = time.perf_counter()
+            qid = (query_id or "").strip()
+            session = self._owl_visual_queries.get(qid) if qid else None
+            target_owl_id = self._select_owl_model_unlocked(
+                owl_model_id or (session or {}).get("owlModelId")
+            )
+            if session is not None:
+                self._ensure_session_owl_model_unlocked(session, target_owl_id)
+
+            resolved_negs, neg_stats = self._resolve_neg_embeddings_unlocked(
+                target_owl_id=target_owl_id,
+                neg_specs=[neg_spec],
+                allowed=None,
+            )
+            if not resolved_negs:
+                raise ValueError("Could not extract negative visual embedding from bounding box.")
+            resolved = resolved_negs[0]
+            matched_iou = resolved.get("matchedIou")
+            matched_box = resolved.get("matchedBox")
+            feat_cached = neg_stats["newlyEmbeddedImages"] == 0
+            engine_used = self._owl_short_tag(target_owl_id, embed=True)
+
+            if session is None:
+                latency_s = round(time.perf_counter() - t0, 3)
+                return {
+                    "queryId": "",
+                    "exemplarId": resolved.get("negId") or None,
+                    "owlModelId": target_owl_id,
+                    "canUndo": False,
+                    "canRedo": False,
+                    "detections": [],
+                    "topScore": 0.0,
+                    "topObjectness": None,
+                    "matchedIou": matched_iou,
+                    "matchedBox": matched_box,
+                    "positivesCount": 0,
+                    "negativesCount": 1,
+                    "classes": [],
+                    "latencySec": latency_s,
+                    "cached": feat_cached,
+                    "engineUsed": engine_used,
+                }
+
+            neg_list = session.setdefault("negSpecs", [])
+            neg_list[:] = [
+                s
+                for s in neg_list
+                if not (
+                    (resolved.get("negId") and s.get("negId") == resolved.get("negId"))
+                    or (
+                        s.get("imageKey") == resolved.get("imageKey")
+                        and s.get("bboxKey") == resolved.get("bboxKey")
+                        and str(s.get("label") or "").lower() == str(resolved.get("label") or "").lower()
+                    )
+                )
+            ]
+            neg_list.append(resolved)
+            self._rebuild_session_classes_unlocked(session)
+
+            classes_map = session["classes"]
+            filtered_buckets = self._filter_class_buckets(classes_map, target_classes)
+            active_buckets = [b for b in filtered_buckets.values() if b.get("positives")]
+            dets: List[AutoDetection] = []
+            top_score = 0.0
+            top_obj: Optional[float] = None
+            if (
+                active_buckets
+                and search_image_path is not None
+                and Path(search_image_path).is_file()
+            ):
+                s_path = Path(search_image_path)
+                s_pack, s_cached = self._extract_owlv2_features_unlocked(
+                    s_path, cache_features=True
+                )
+                feat_cached = feat_cached and s_cached
+                dets, top_score = self._search_multiclass_features_unlocked(
+                    feat_pack=s_pack,
+                    class_buckets=classes_map,
+                    threshold=threshold,
+                    min_objectness=min_objectness,
+                    nms_iou=nms_iou,
+                    label_override=None,
+                    target_classes=target_classes,
+                    id_prefix="owlv",
+                )
+                top_obj = self._last_top_objectness
+                if use_sam_masks and dets:
+                    dets, engine_used = self._refine_dets_with_cached_sam_unlocked(
+                        image_path=s_path,
+                        detections=dets,
+                        sam_refiner_id=sam_refiner_id,
+                        complexity=complexity,
+                        base_engine_tag=engine_used,
+                    )
+
+            pos_cnt, neg_cnt = self._session_counts_unlocked(session, target_classes)
+            latency_s = round(time.perf_counter() - t0, 3)
+            return {
+                "queryId": qid,
+                "exemplarId": resolved.get("negId") or None,
+                "owlModelId": target_owl_id,
+                "canUndo": len(session.get("drawnStack") or []) > 0,
+                "canRedo": len(session.get("drawnRedoStack") or []) > 0,
+                "detections": dets,
+                "topScore": top_score,
+                "topObjectness": top_obj,
+                "matchedIou": matched_iou,
+                "matchedBox": matched_box,
+                "positivesCount": pos_cnt,
+                "negativesCount": neg_cnt,
+                "classes": self._session_class_summaries_unlocked(session, target_classes),
+                "latencySec": latency_s,
+                "cached": feat_cached,
+                "engineUsed": engine_used,
+            }
+
+    def remove_pool_negative(
+        self,
+        *,
+        query_id: Optional[str],
+        neg_id: Optional[str] = None,
+        clear_all: bool = False,
+        owl_model_id: Optional[str] = None,
+        target_classes: Optional[List[str]] = None,
+        search_image_path: Optional[Path] = None,
+        threshold: float = 0.65,
+        min_objectness: float = 0.01,
+        nms_iou: float = 0.30,
+        use_sam_masks: bool = False,
+        sam_refiner_id: str = "sam2.1-s",
+        complexity: float = 0.5,
+    ) -> Dict[str, Any]:
+        """Remove one or all hard negatives from active RAM session and re-search current frame."""
+        with _PT_LOCK:
+            t0 = time.perf_counter()
+            qid = (query_id or "").strip()
+            session = self._owl_visual_queries.get(qid) if qid else None
+            target_owl_id = self._select_owl_model_unlocked(
+                owl_model_id or (session or {}).get("owlModelId")
+            )
+            engine_used = self._owl_short_tag(target_owl_id, embed=True)
+            if session is None:
+                return {
+                    "queryId": "",
+                    "exemplarId": neg_id,
+                    "owlModelId": target_owl_id,
+                    "canUndo": False,
+                    "canRedo": False,
+                    "detections": [],
+                    "topScore": 0.0,
+                    "topObjectness": None,
+                    "matchedIou": None,
+                    "matchedBox": None,
+                    "positivesCount": 0,
+                    "negativesCount": 0,
+                    "classes": [],
+                    "latencySec": round(time.perf_counter() - t0, 3),
+                    "cached": True,
+                    "engineUsed": engine_used,
+                }
+
+            self._ensure_session_owl_model_unlocked(session, target_owl_id)
+            if clear_all:
+                session["negSpecs"] = []
+                session["drawnStack"] = [
+                    e for e in (session.get("drawnStack") or []) if e.get("polarity") != "negative"
+                ]
+                session["drawnRedoStack"] = [
+                    e for e in (session.get("drawnRedoStack") or []) if e.get("polarity") != "negative"
+                ]
+            elif neg_id:
+                session["negSpecs"] = [
+                    s for s in (session.get("negSpecs") or []) if s.get("negId") != neg_id
+                ]
+                session["drawnStack"] = [
+                    e for e in (session.get("drawnStack") or []) if e.get("exemplarId") != neg_id
+                ]
+
+            self._rebuild_session_classes_unlocked(session)
+            classes_map = session["classes"]
+            filtered_buckets = self._filter_class_buckets(classes_map, target_classes)
+            active_buckets = [b for b in filtered_buckets.values() if b.get("positives")]
+            dets: List[AutoDetection] = []
+            top_score = 0.0
+            top_obj: Optional[float] = None
+            feat_cached = False
+            if (
+                active_buckets
+                and search_image_path is not None
+                and Path(search_image_path).is_file()
+            ):
+                s_path = Path(search_image_path)
+                s_pack, feat_cached = self._extract_owlv2_features_unlocked(
+                    s_path, cache_features=True
+                )
+                dets, top_score = self._search_multiclass_features_unlocked(
+                    feat_pack=s_pack,
+                    class_buckets=classes_map,
+                    threshold=threshold,
+                    min_objectness=min_objectness,
+                    nms_iou=nms_iou,
+                    label_override=None,
+                    target_classes=target_classes,
+                    id_prefix="owlv",
+                )
+                top_obj = self._last_top_objectness
+                if use_sam_masks and dets:
+                    dets, engine_used = self._refine_dets_with_cached_sam_unlocked(
+                        image_path=s_path,
+                        detections=dets,
+                        sam_refiner_id=sam_refiner_id,
+                        complexity=complexity,
+                        base_engine_tag=engine_used,
+                    )
+
+            pos_cnt, neg_cnt = self._session_counts_unlocked(session, target_classes)
+            latency_s = round(time.perf_counter() - t0, 3)
+            return {
+                "queryId": qid,
+                "exemplarId": neg_id,
+                "owlModelId": target_owl_id,
+                "canUndo": len(session.get("drawnStack") or []) > 0,
+                "canRedo": len(session.get("drawnRedoStack") or []) > 0,
+                "detections": dets,
+                "topScore": top_score,
+                "topObjectness": top_obj,
+                "matchedIou": None,
+                "matchedBox": None,
+                "positivesCount": pos_cnt,
+                "negativesCount": neg_cnt,
+                "classes": self._session_class_summaries_unlocked(session, target_classes),
+                "latencySec": latency_s,
+                "cached": feat_cached,
                 "engineUsed": engine_used,
             }
 
@@ -1672,6 +2681,7 @@ class PyTorchVisionEngine:
         use_sam_masks: bool = False,
         sam_refiner_id: str = "sam2.1-s",
         complexity: float = 0.5,
+        roboflow_image_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         resolved_box = list(bbox_1000) if (bbox_1000 and len(bbox_1000) == 4) else None
         if resolved_box is None and point_1000 and len(point_1000) >= 2:
@@ -1707,9 +2717,36 @@ class PyTorchVisionEngine:
                 self._ensure_session_owl_model_unlocked(existing_session, target_owl_id)
 
             feat_pack, feat_cached = self._extract_owlv2_features_unlocked(image_path)
-            emb, matched_iou, matched_box = self._embed_region_from_features(
-                feat_pack, resolved_box
-            )
+            img_key = aa_db.resolve_image_key(roboflow_image_id, image_path)
+
+            if polarity == "negative":
+                neg_mat, matched_iou, matched_box = self._embed_negative_region_from_features(
+                    feat_pack, resolved_box
+                )
+                emb_list = [
+                    np.asarray(neg_mat[i], dtype=np.float32).reshape(-1)
+                    for i in range(neg_mat.shape[0])
+                ]
+                emb = emb_list[0]
+                neg_b_key = f"neg:{aa_db.canonical_bbox_key(resolved_box)}"
+                self._cache_neg_embed_unlocked((target_owl_id, img_key, neg_b_key), neg_mat)
+                aa_db.upsert_vit_box_embeddings(
+                    [
+                        (
+                            target_owl_id,
+                            img_key,
+                            neg_b_key,
+                            int(neg_mat.shape[1]),
+                            np.ascontiguousarray(neg_mat).tobytes(),
+                            float(matched_iou),
+                        )
+                    ]
+                )
+            else:
+                emb, matched_iou, matched_box = self._embed_region_from_features(
+                    feat_pack, resolved_box
+                )
+                emb_list = []
 
             if not qid or qid not in self._owl_visual_queries:
                 if polarity == "negative":
@@ -1726,7 +2763,6 @@ class PyTorchVisionEngine:
             clean_label = (label or "").strip() or session.get("label") or "object"
             cls_key = clean_label.lower()
             ex_id = f"ex-{uuid.uuid4().hex[:8]}"
-            target_cls_keys: List[str] = []
 
             if polarity == "negative":
                 pos_cnt_now, _ = self._session_counts_unlocked(session)
@@ -1734,47 +2770,36 @@ class PyTorchVisionEngine:
                     raise ValueError(
                         "Add at least one positive example box before adding a negative box."
                     )
-                if cls_key in classes_map and classes_map[cls_key].get("positives"):
-                    classes_map[cls_key]["negatives"].append(emb)
-                    target_cls_keys.append(cls_key)
-                elif len(classes_map) == 1:
-                    only_key = next(iter(classes_map.keys()))
-                    classes_map[only_key]["negatives"].append(emb)
-                    target_cls_keys.append(only_key)
-                else:
-                    for ck, b in classes_map.items():
-                        if b.get("positives"):
-                            b["negatives"].append(emb)
-                            target_cls_keys.append(ck)
-            else:
-                bucket = classes_map.setdefault(
-                    cls_key,
-                    {
-                        "label": clean_label,
-                        "positives": [],
-                        "negatives": [],
-                        "imagePaths": set(),
-                    },
-                )
-                bucket["positives"].append(emb)
-                bucket["imagePaths"].add(str(image_path))
-                session["label"] = clean_label
-                target_cls_keys.append(cls_key)
 
             drawn_stack = session.setdefault("drawnStack", [])
             drawn_redo = session.setdefault("drawnRedoStack", [])
+            b_key_val = (
+                f"neg:{aa_db.canonical_bbox_key(resolved_box)}"
+                if polarity == "negative"
+                else aa_db.canonical_bbox_key(resolved_box)
+            )
+            entry_meta = {
+                "itemId": "",
+                "imageKey": img_key,
+                "bboxKey": b_key_val,
+                "filename": image_path.name,
+            }
             drawn_stack.append(
                 {
                     "exemplarId": ex_id,
-                    "clsKeys": target_cls_keys,
+                    "clsKeys": [cls_key],
                     "label": clean_label,
                     "polarity": polarity,
                     "embedding": emb,
+                    **({"embeddings": emb_list} if polarity == "negative" else {}),
                     "imagePath": str(image_path),
                     "bbox1000": [float(v) for v in resolved_box],
+                    "meta": entry_meta,
                 }
             )
             drawn_redo.clear()
+            self._rebuild_session_classes_unlocked(session)
+            classes_map = session["classes"]
 
             pos_cnt, neg_cnt = self._session_counts_unlocked(session, target_classes)
             dets, top_score = self._search_multiclass_features_unlocked(
@@ -1853,7 +2878,6 @@ class PyTorchVisionEngine:
             )
             self._ensure_session_owl_model_unlocked(session, target_owl_id)
 
-            classes_map = session.setdefault("classes", {})
             drawn_stack = session.setdefault("drawnStack", [])
             drawn_redo = session.setdefault("drawnRedoStack", [])
             acted_id: Optional[str] = None
@@ -1861,46 +2885,15 @@ class PyTorchVisionEngine:
             if action == "undo" and drawn_stack:
                 entry = drawn_stack.pop()
                 acted_id = entry.get("exemplarId")
-                target_field = (
-                    "positives" if entry.get("polarity") == "positive" else "negatives"
-                )
-                emb = entry["embedding"]
-                for ck in entry.get("clsKeys") or []:
-                    bucket = classes_map.get(ck)
-                    if not bucket:
-                        continue
-                    lst = bucket.get(target_field) or []
-                    for idx in range(len(lst) - 1, -1, -1):
-                        if np.array_equal(lst[idx], emb):
-                            lst.pop(idx)
-                            break
-                    if not bucket.get("positives") and not bucket.get("negatives"):
-                        classes_map.pop(ck, None)
                 drawn_redo.append(entry)
+                self._rebuild_session_classes_unlocked(session)
             elif action == "redo" and drawn_redo:
                 entry = drawn_redo.pop()
                 acted_id = entry.get("exemplarId")
-                target_field = (
-                    "positives" if entry.get("polarity") == "positive" else "negatives"
-                )
-                emb = entry["embedding"]
-                clean_lbl = str(entry.get("label") or "object")
-                for ck in entry.get("clsKeys") or [clean_lbl.lower()]:
-                    bucket = classes_map.setdefault(
-                        ck,
-                        {
-                            "label": clean_lbl,
-                            "positives": [],
-                            "negatives": [],
-                            "imagePaths": set(),
-                        },
-                    )
-                    bucket[target_field].append(emb)
-                    if target_field == "positives" and entry.get("imagePath"):
-                        bucket["imagePaths"].add(str(entry["imagePath"]))
-                        session["label"] = clean_lbl
                 drawn_stack.append(entry)
+                self._rebuild_session_classes_unlocked(session)
 
+            classes_map = session.setdefault("classes", {})
             pos_cnt, neg_cnt = self._session_counts_unlocked(session, target_classes)
             filtered_buckets = self._filter_class_buckets(classes_map, target_classes)
             active_buckets = [b for b in filtered_buckets.values() if b.get("positives")]
@@ -1976,6 +2969,7 @@ class PyTorchVisionEngine:
         use_sam_masks: bool = False,
         sam_refiner_id: str = "sam2.1-s",
         complexity: float = 0.5,
+        cache_features: bool = True,
     ) -> Dict[str, Any]:
         allowed = self._normalize_target_classes(target_classes)
         if allowed is not None and not allowed:
@@ -2011,7 +3005,9 @@ class PyTorchVisionEngine:
                 else None
             )
             t0 = time.perf_counter()
-            feat_pack, feat_cached = self._extract_owlv2_features_unlocked(image_path)
+            feat_pack, feat_cached = self._extract_owlv2_features_unlocked(
+                image_path, cache_features=cache_features
+            )
             dets, top_score = self._search_multiclass_features_unlocked(
                 feat_pack=feat_pack,
                 class_buckets=classes_map,

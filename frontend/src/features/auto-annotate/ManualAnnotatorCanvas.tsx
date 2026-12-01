@@ -34,6 +34,7 @@ import type {
   SmartSelectPoint,
   VisualDrawMode,
   VisualEmbedExemplarBox,
+  VitNegPoolEntry,
 } from "./types";
 
 interface ManualAnnotatorCanvasProps {
@@ -83,6 +84,7 @@ interface ManualAnnotatorCanvasProps {
   visualHits: AutoDetection[];
   showVisualOverlay: boolean;
   visualExemplars: VisualEmbedExemplarBox[];
+  pooledNegatives: VitNegPoolEntry[];
   visualBusy: boolean;
   visualDrawMode: VisualDrawMode;
   onExitVisualDrawMode: () => void;
@@ -97,6 +99,11 @@ interface ManualAnnotatorCanvasProps {
     point: [number, number],
     polarity: "positive" | "negative"
   ) => void;
+  onConfirmNegativeBox: (
+    bbox: [number, number, number, number],
+    label: string
+  ) => Promise<void> | void;
+  onRemoveNegativeBox?: (negId: string) => void;
   onCommitVisualHits: () => void;
   onClearVisualHits: () => void;
   onDismissVisualHit: (hitId: string) => void;
@@ -226,6 +233,7 @@ export function ManualAnnotatorCanvas({
   visualHits,
   showVisualOverlay,
   visualExemplars,
+  pooledNegatives,
   visualBusy,
   visualDrawMode,
   onExitVisualDrawMode,
@@ -234,6 +242,8 @@ export function ManualAnnotatorCanvas({
   onToggleVitRefDet,
   onVisualEmbedDragBox,
   onVisualEmbedClickPoint,
+  onConfirmNegativeBox,
+  onRemoveNegativeBox,
   onCommitVisualHits,
   onClearVisualHits,
   onDismissVisualHit,
@@ -319,6 +329,17 @@ export function ManualAnnotatorCanvas({
     top: 16,
   });
 
+  // Pending hard negative box confirmation hovering popup
+  const [pendingNegativeDraft, setPendingNegativeDraft] = useState<{
+    bbox: [number, number, number, number];
+    targetLabel: string;
+  } | null>(null);
+  const [confirmingNegative, setConfirmingNegative] = useState(false);
+  const [negPopupPos, setNegPopupPos] = useState<{ left: number; top: number }>({
+    left: 16,
+    top: 16,
+  });
+
   const clearHoverPreview = useCallback(() => {
     if (hoverTimerRef.current !== null) {
       window.clearTimeout(hoverTimerRef.current);
@@ -348,7 +369,16 @@ export function ManualAnnotatorCanvas({
     editorDraggedRef.current = false;
     editorDragRef.current = null;
     smartCardDragRef.current = null;
+    setPendingNegativeDraft(null);
+    setConfirmingNegative(false);
   }, [clearHoverPreview, item.id]);
+
+  useEffect(() => {
+    if (!visualDrawMode) {
+      setPendingNegativeDraft(null);
+      setConfirmingNegative(false);
+    }
+  }, [visualDrawMode]);
 
   // Clear in-progress polygon / smart draft if user changes tools
   useEffect(() => {
@@ -533,9 +563,44 @@ export function ManualAnnotatorCanvas({
     [showVisualOverlay, visualHits]
   );
 
+  const confirmPendingNegative = useCallback(async () => {
+    if (!pendingNegativeDraft || confirmingNegative) return;
+    setConfirmingNegative(true);
+    try {
+      await onConfirmNegativeBox(
+        pendingNegativeDraft.bbox,
+        pendingNegativeDraft.targetLabel
+      );
+      setPendingNegativeDraft(null);
+    } catch {
+      // Parent displays error cleanly; keep draft so user can retry or cancel
+    } finally {
+      setConfirmingNegative(false);
+    }
+  }, [confirmingNegative, onConfirmNegativeBox, pendingNegativeDraft]);
+
   // Spacebar pan + canvas tool keyboard helpers
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (pendingNegativeDraft) {
+        if (
+          !(e.target instanceof HTMLInputElement) &&
+          !(e.target instanceof HTMLTextAreaElement)
+        ) {
+          if (e.key === "Enter") {
+            e.preventDefault();
+            e.stopPropagation();
+            void confirmPendingNegative();
+            return;
+          }
+          if (e.key === "Escape") {
+            e.preventDefault();
+            e.stopPropagation();
+            if (!confirmingNegative) setPendingNegativeDraft(null);
+            return;
+          }
+        }
+      }
       if (
         e.target instanceof HTMLInputElement ||
         e.target instanceof HTMLTextAreaElement ||
@@ -547,7 +612,10 @@ export function ManualAnnotatorCanvas({
         e.preventDefault();
         setSpaceDown(true);
       } else if (e.key === "Escape") {
-        if (draftPoly.length > 0) {
+        if (pendingNegativeDraft) {
+          e.preventDefault();
+          if (!confirmingNegative) setPendingNegativeDraft(null);
+        } else if (draftPoly.length > 0) {
           e.preventDefault();
           setDraftPoly([]);
         } else if (activeVisualHits.length > 0) {
@@ -572,7 +640,10 @@ export function ManualAnnotatorCanvas({
           onSelectDet(null);
         }
       } else if (e.key === "Enter") {
-        if (tool === "polygon" && draftPoly.length >= 3) {
+        if (pendingNegativeDraft) {
+          e.preventDefault();
+          void confirmPendingNegative();
+        } else if (tool === "polygon" && draftPoly.length >= 3) {
           e.preventDefault();
           commitPolygon(draftPoly);
         } else if (activeVisualHits.length > 0) {
@@ -622,6 +693,8 @@ export function ManualAnnotatorCanvas({
     clearHoverPreview,
     commitPolygon,
     commitSmartPreview,
+    confirmPendingNegative,
+    confirmingNegative,
     draftBoxStart,
     draftPoly,
     handleSmartPointUndo,
@@ -631,6 +704,7 @@ export function ManualAnnotatorCanvas({
     onDeleteSelected,
     onExitVisualDrawMode,
     onSelectDet,
+    pendingNegativeDraft,
     selectedDetId,
     smartMultiPoint,
     smartPoints.length,
@@ -704,8 +778,10 @@ export function ManualAnnotatorCanvas({
     if (!norm) return;
 
     if (visualDrawMode) {
-      if (e.button === 2 || e.button !== 0 || visualBusy) return;
+      if (e.button === 2 || e.button !== 0 || visualBusy || confirmingNegative) return;
       e.preventDefault();
+      viewportRef.current?.focus({ preventScroll: true });
+      setPendingNegativeDraft(null);
       e.currentTarget.setPointerCapture(e.pointerId);
       setSmartDragStart({
         clientX: e.clientX,
@@ -955,7 +1031,21 @@ export function ManualAnnotatorCanvas({
         const effPolarity: "positive" | "negative" = e.altKey
           ? "negative"
           : visualDrawMode;
-        if (dragDistPx > 12) {
+        if (effPolarity === "negative") {
+          if (dragDistPx > 6) {
+            const bx1 = clamp1000(Math.min(start.norm[0], endNorm[0]));
+            const by1 = clamp1000(Math.min(start.norm[1], endNorm[1]));
+            const bx2 = Math.min(1000, Math.max(bx1 + 2, clamp1000(Math.max(start.norm[0], endNorm[0]))));
+            const by2 = Math.min(1000, Math.max(by1 + 2, clamp1000(Math.max(start.norm[1], endNorm[1]))));
+            setPendingNegativeDraft({
+              bbox: [bx1, by1, bx2, by2],
+              targetLabel: activeClass.trim() || "object",
+            });
+            requestAnimationFrame(() => {
+              viewportRef.current?.focus({ preventScroll: true });
+            });
+          }
+        } else if (dragDistPx > 12) {
           const bx1 = Math.min(start.norm[0], endNorm[0]);
           const by1 = Math.min(start.norm[1], endNorm[1]);
           const bx2 = Math.max(start.norm[0], endNorm[0]);
@@ -1137,6 +1227,40 @@ export function ManualAnnotatorCanvas({
     setEditorPos({ left: clampedLeft, top: clampedTop });
   }, [isDraggingDet, item.id, pan, selectedDet, tool, zoom]);
 
+  useEffect(() => {
+    if (!pendingNegativeDraft) return;
+    const vp = viewportRef.current;
+    const st = stageRef.current;
+    if (!vp || !st) {
+      setNegPopupPos({ left: 16, top: 16 });
+      return;
+    }
+    const vpRect = vp.getBoundingClientRect();
+    const stRect = st.getBoundingClientRect();
+    const [bx1, by1, bx2, by2] = pendingNegativeDraft.bbox;
+    const boxLeft = stRect.left - vpRect.left + (bx1 / 1000) * stRect.width;
+    const boxBottom = stRect.top - vpRect.top + (by2 / 1000) * stRect.height;
+    const boxTop = stRect.top - vpRect.top + (by1 / 1000) * stRect.height;
+    const boxCenterX =
+      stRect.left - vpRect.left + (((bx1 + bx2) * 0.5) / 1000) * stRect.width;
+
+    const cardW = 264;
+    const cardH = 152;
+    let rawLeft = boxCenterX - cardW * 0.5;
+    if (Number.isNaN(rawLeft)) rawLeft = boxLeft;
+    let rawTop = boxBottom + 10;
+    if (rawTop + cardH > vpRect.height - 56) {
+      rawTop = boxTop - cardH - 10;
+    }
+    const clampedLeft = Math.round(
+      Math.min(Math.max(rawLeft, 12), Math.max(12, vpRect.width - cardW - 56))
+    );
+    const clampedTop = Math.round(
+      Math.min(Math.max(rawTop, 12), Math.max(12, vpRect.height - cardH - 16))
+    );
+    setNegPopupPos({ left: clampedLeft, top: clampedTop });
+  }, [item.id, pan, pendingNegativeDraft, zoom]);
+
   const commitEditorLabel = useCallback(() => {
     if (!selectedDet) return;
     const clean = editorLabel.trim();
@@ -1268,7 +1392,7 @@ export function ManualAnnotatorCanvas({
         >
           <span>
             {visualDrawMode === "negative"
-              ? "Draw − Negative box (Esc to exit)"
+              ? "Draw − Negative box · confirm popup on release (Esc to exit)"
               : "Draw + Example box · Alt+Drag for − (Esc to exit)"}
           </span>
           <button
@@ -1796,7 +1920,27 @@ export function ManualAnnotatorCanvas({
             </g>
           )}
 
-          {/* Visual Embed Exemplars (Example + / Negative -) & Live Matches */}
+          {/* Persisted Hard Negatives from ViT Reference Pool + Transient Visual Embed Exemplars */}
+          {showOverlay &&
+            (showVisualExemplars || visualDrawMode !== null) &&
+            pooledNegatives
+              .filter((neg) => neg.itemId === item.id && neg.bbox_2d.length === 4)
+              .map((neg) => (
+                <rect
+                  key={`pool-neg-${neg.id}`}
+                  x={neg.bbox_2d[0]}
+                  y={neg.bbox_2d[1]}
+                  width={Math.max(1, neg.bbox_2d[2] - neg.bbox_2d[0])}
+                  height={Math.max(1, neg.bbox_2d[3] - neg.bbox_2d[1])}
+                  fill={hexToRgba("#FB7185", 0.16)}
+                  stroke="#FB7185"
+                  strokeWidth={2.4}
+                  strokeDasharray="6 3"
+                  vectorEffect="non-scaling-stroke"
+                  className="pointer-events-none"
+                />
+              ))}
+
           {(showVisualExemplars || visualDrawMode !== null) &&
             visualExemplars
               .filter((ex) => ex.itemId === item.id && ex.bbox_2d.length === 4)
@@ -1819,6 +1963,28 @@ export function ManualAnnotatorCanvas({
                   />
                 );
               })}
+
+          {/* Pending Hard Negative Confirmation Box Preview */}
+          {pendingNegativeDraft && (
+            <rect
+              x={pendingNegativeDraft.bbox[0]}
+              y={pendingNegativeDraft.bbox[1]}
+              width={Math.max(
+                1,
+                pendingNegativeDraft.bbox[2] - pendingNegativeDraft.bbox[0]
+              )}
+              height={Math.max(
+                1,
+                pendingNegativeDraft.bbox[3] - pendingNegativeDraft.bbox[1]
+              )}
+              fill={hexToRgba("#FB7185", 0.24)}
+              stroke="#FB7185"
+              strokeWidth={2.8}
+              strokeDasharray="5 3"
+              vectorEffect="non-scaling-stroke"
+              className="pointer-events-none"
+            />
+          )}
 
           {activeVisualHits.map((det) => {
             const hasPoly = Boolean(det.polygon && det.polygon.length >= 3);
@@ -2129,6 +2295,39 @@ export function ManualAnnotatorCanvas({
             />
           ))}
 
+        {/* Persisted Hard Negative Tags overlay */}
+        {showOverlay &&
+          showLabels &&
+          (showVisualExemplars || visualDrawMode !== null) &&
+          pooledNegatives
+            .filter((neg) => neg.itemId === item.id && neg.bbox_2d.length === 4)
+            .map((neg) => (
+              <div
+                key={`neg-tag-${neg.id}`}
+                onPointerDown={(e) => e.stopPropagation()}
+                style={{
+                  left: `${neg.bbox_2d[0] / 10}%`,
+                  top: `${neg.bbox_2d[1] / 10}%`,
+                  transform: `translate(0, -100%) scale(${invScale})`,
+                  transformOrigin: "bottom left",
+                }}
+                className="font-mono-tech absolute z-20 inline-flex items-center gap-1 rounded-t-md border border-rose-400/70 bg-rose-950/90 px-1.5 py-0.5 text-[10px] font-semibold text-rose-200 shadow"
+              >
+                <span>− neg · {neg.label}</span>
+                {onRemoveNegativeBox && (
+                  <button
+                    type="button"
+                    onClick={() => onRemoveNegativeBox(neg.id)}
+                    title="Remove hard negative from ViT Reference Pool"
+                    aria-label={`Remove negative ${neg.label}`}
+                    className="rounded px-0.5 text-rose-300 hover:bg-rose-500/30 hover:text-white"
+                  >
+                    ×
+                  </button>
+                )}
+              </div>
+            ))}
+
         {/* Smart Select Click Markers & Refine Cursor Action Badge */}
         {tool === "smart_select" &&
           smartPoints.map((pt, idx) => (
@@ -2170,6 +2369,92 @@ export function ManualAnnotatorCanvas({
             );
           })()}
       </div>
+
+      {/* Hovering Confirmation Pop-Up for Hard Negative Reference Box */}
+      {pendingNegativeDraft && (
+        <div
+          onPointerDown={(e) => e.stopPropagation()}
+          onWheel={(e) => e.stopPropagation()}
+          style={{ left: `${negPopupPos.left}px`, top: `${negPopupPos.top}px` }}
+          className="absolute z-40 w-[264px] overflow-hidden rounded-2xl border border-rose-400/65 bg-[#141416]/95 shadow-2xl backdrop-blur-md"
+          role="dialog"
+          aria-label="Add this as a negative?"
+        >
+          <div className="flex items-center justify-between border-b border-[#26262A] bg-[#1A1417] px-3 py-2">
+            <div className="flex items-center gap-1.5">
+              <Ban className="h-3.5 w-3.5 text-rose-400" />
+              <span className="text-xs font-semibold text-rose-200">
+                Add this as a negative?
+              </span>
+            </div>
+            <button
+              type="button"
+              disabled={confirmingNegative}
+              onClick={() => setPendingNegativeDraft(null)}
+              aria-label="Cancel negative"
+              className="rounded p-0.5 text-[#8A8A8E] hover:text-white disabled:opacity-40"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+
+          <div className="space-y-2.5 p-3">
+            <div className="flex items-center justify-between gap-2 text-[11px]">
+              <span className="font-mono-tech text-[#A1A1AA]">Exclude from:</span>
+              {classColors.length > 1 ? (
+                <select
+                  value={pendingNegativeDraft.targetLabel}
+                  disabled={confirmingNegative}
+                  onChange={(e) => {
+                    const nextLbl = e.target.value;
+                    setPendingNegativeDraft((prev) =>
+                      prev ? { ...prev, targetLabel: nextLbl } : null
+                    );
+                  }}
+                  aria-label="Target class for hard negative"
+                  className="font-mono-tech max-w-[140px] rounded-md border border-[#303035] bg-[#0A0A0C] px-2 py-0.5 text-[11px] font-semibold text-white focus:border-rose-400 focus:outline-none disabled:opacity-45"
+                >
+                  {classColors.map((cc) => (
+                    <option key={cc.name} value={cc.name}>
+                      {cc.name}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <span className="font-mono-tech rounded border border-[#303035] bg-[#0A0A0C] px-2 py-0.5 font-semibold text-white">
+                  {pendingNegativeDraft.targetLabel}
+                </span>
+              )}
+            </div>
+
+            <p className="text-[10px] leading-snug text-[#8A8A8E]">
+              Adds to ViT Reference Pool &amp; excludes matching regions.
+            </p>
+
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={confirmingNegative}
+                onClick={() => setPendingNegativeDraft(null)}
+                className="rounded-lg border border-[#303035] bg-[#0A0A0C] px-2.5 py-1 text-[11px] font-medium text-[#D4D4D8] hover:border-white/30 hover:text-white disabled:opacity-40"
+              >
+                Cancel (Esc)
+              </button>
+              <button
+                type="button"
+                disabled={confirmingNegative}
+                onClick={() => void confirmPendingNegative()}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-rose-500 px-3 py-1 text-[11px] font-semibold text-white transition-colors hover:bg-rose-400 disabled:opacity-50"
+              >
+                {confirmingNegative && (
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                )}
+                <span>Add Negative (Enter)</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Floating Draggable Annotation Editor Pop-Up on Drag Selection (matching Roboflow UX) */}
       {tool === "drag" && selectedDet && !isDraggingDet && (
@@ -2397,12 +2682,40 @@ export function ManualAnnotatorCanvas({
         </div>
       )}
 
-      {/* Selected Count Chip matching Roboflow indicator (top-center in Drag mode so zero bottom-bar collision) */}
-      {tool === "drag" && selectedDet && !isDraggingDet && (
-        <div className="pointer-events-none absolute top-3 left-1/2 z-20 -translate-x-1/2 rounded-full border border-[#303035] bg-[#141416]/95 px-3 py-1 font-mono-tech text-[11px] text-[#D4D4D8] shadow">
-          1 annotation selected
-        </div>
-      )}
+      {/* Selected Annotation Indicator + 1-Click ViT Reference Tag Pill */}
+      {selectedDet &&
+        !isDraggingDet &&
+        !(tool === "polygon" && draftPoly.length > 0) && (
+          <div className="absolute top-3 left-1/2 z-20 flex -translate-x-1/2 items-center gap-2 rounded-full border border-[#303035] bg-[#141416]/95 px-3 py-1 font-mono-tech text-[11px] text-[#D4D4D8] shadow-xl backdrop-blur-md">
+            <span className="max-w-[140px] truncate">{selectedDet.label}</span>
+            <button
+              type="button"
+              onClick={() => onToggleVitRefDet(selectedDet.id)}
+              title={
+                vitRefDetIds.has(selectedDet.id)
+                  ? "Remove this box from ViT Reference Pool"
+                  : "Tag this box into ViT Reference Pool"
+              }
+              className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium transition-colors ${
+                vitRefDetIds.has(selectedDet.id)
+                  ? "border-emerald-500/60 bg-emerald-500/20 text-emerald-200 hover:bg-emerald-500/30"
+                  : "border-[#F2853F]/60 bg-[#F2853F]/15 text-[#F2853F] hover:bg-[#F2853F]/25"
+              }`}
+            >
+              {vitRefDetIds.has(selectedDet.id) ? (
+                <>
+                  <BookmarkCheck className="h-3 w-3" />
+                  <span>Pinned as ViT Ref</span>
+                </>
+              ) : (
+                <>
+                  <BookmarkPlus className="h-3 w-3" />
+                  <span>Set as ViT Ref</span>
+                </>
+              )}
+            </button>
+          </div>
+        )}
 
       {/* Floating Vertical Right Toolbar (Screenshot UX in Control One theme) */}
       <div

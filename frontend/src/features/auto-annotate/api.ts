@@ -23,6 +23,14 @@ import type {
   VisualEmbedResponse,
   VisualEmbedSearchRequest,
   VisualEmbedUndoRedoRequest,
+  VitAddNegativeRequest,
+  VitLoadPreviousRequest,
+  VitNegativePoolActionResponse,
+  VitPoolEntry,
+  VitPoolStateResponse,
+  VitRemoveNegativeRequest,
+  VitUnloadPreviousRequest,
+  VitUnloadPreviousResponse,
 } from "./types";
 
 function resolveAutoUrl(baseUrl: string, maybeRelative: string): string {
@@ -434,6 +442,129 @@ export async function visualEmbedBuildRefsApi(
   );
   if (!res.ok) await throwResponseError(res);
   return (await res.json()) as VisualEmbedBuildRefsResponse;
+}
+
+export async function fetchVitPoolStateApi(
+  baseUrl: string,
+  jobId: string,
+  owlModelId?: string,
+  signal?: AbortSignal
+): Promise<VitPoolStateResponse> {
+  const qs = owlModelId
+    ? `?owl_model_id=${encodeURIComponent(owlModelId)}`
+    : "";
+  const res = await fetch(
+    `${baseUrl}/api/v1/auto-annotate/jobs/${encodeURIComponent(
+      jobId
+    )}/visual-embed/pool${qs}`,
+    { method: "GET", signal }
+  );
+  if (!res.ok) await throwResponseError(res);
+  return (await res.json()) as VitPoolStateResponse;
+}
+
+export async function saveVitPoolApi(
+  baseUrl: string,
+  jobId: string,
+  entries: VitPoolEntry[]
+): Promise<{ ok: boolean; totalBoxes: number }> {
+  const res = await fetch(
+    `${baseUrl}/api/v1/auto-annotate/jobs/${encodeURIComponent(
+      jobId
+    )}/visual-embed/pool`,
+    {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ entries }),
+    }
+  );
+  if (!res.ok) await throwResponseError(res);
+  return (await res.json()) as { ok: boolean; totalBoxes: number };
+}
+
+export async function loadPreviousVitRefsApi(
+  baseUrl: string,
+  jobId: string,
+  payload: VitLoadPreviousRequest,
+  signal?: AbortSignal
+): Promise<VisualEmbedBuildRefsResponse> {
+  const res = await fetch(
+    `${baseUrl}/api/v1/auto-annotate/jobs/${encodeURIComponent(
+      jobId
+    )}/visual-embed/load-previous`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      signal,
+    }
+  );
+  if (!res.ok) await throwResponseError(res);
+  return (await res.json()) as VisualEmbedBuildRefsResponse;
+}
+
+export async function unloadPreviousVitRefsApi(
+  baseUrl: string,
+  jobId: string,
+  payload: VitUnloadPreviousRequest,
+  signal?: AbortSignal
+): Promise<VitUnloadPreviousResponse> {
+  const res = await fetch(
+    `${baseUrl}/api/v1/auto-annotate/jobs/${encodeURIComponent(
+      jobId
+    )}/visual-embed/unload-previous`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      signal,
+    }
+  );
+  if (!res.ok) await throwResponseError(res);
+  return (await res.json()) as VitUnloadPreviousResponse;
+}
+
+export async function addVitNegativeApi(
+  baseUrl: string,
+  jobId: string,
+  itemId: string,
+  payload: VitAddNegativeRequest,
+  signal?: AbortSignal
+): Promise<VitNegativePoolActionResponse> {
+  const res = await fetch(
+    `${baseUrl}/api/v1/auto-annotate/jobs/${encodeURIComponent(
+      jobId
+    )}/items/${encodeURIComponent(itemId)}/visual-embed/negatives`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      signal,
+    }
+  );
+  if (!res.ok) await throwResponseError(res);
+  return (await res.json()) as VitNegativePoolActionResponse;
+}
+
+export async function removeVitNegativeApi(
+  baseUrl: string,
+  jobId: string,
+  payload: VitRemoveNegativeRequest,
+  signal?: AbortSignal
+): Promise<VitNegativePoolActionResponse> {
+  const res = await fetch(
+    `${baseUrl}/api/v1/auto-annotate/jobs/${encodeURIComponent(
+      jobId
+    )}/visual-embed/negatives/remove`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      signal,
+    }
+  );
+  if (!res.ok) await throwResponseError(res);
+  return (await res.json()) as VitNegativePoolActionResponse;
 }
 
 export async function visualEmbedUndoRedoApi(
