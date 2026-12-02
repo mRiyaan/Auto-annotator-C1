@@ -329,6 +329,18 @@ export function AutoAnnotateView() {
         note: "Preview",
       },
       {
+        id: "yolov8-hand-detect",
+        label: "YOLOv8 Hand Detector (Custom Fine-Tuned · best.pt)",
+        shortLabel: "YOLOv8 Hand",
+        engine: "YOLOv8 PyTorch",
+        quantization: "FP16/FP32 CUDA/MPS",
+        available: true,
+        supportsPolygon: true,
+        supportsFewShot: false,
+        fixedClasses: ["hand"],
+        note: "Ready (.pt custom fine-tuned weight)",
+      },
+      {
         id: "owlv2-base-patch16-ensemble",
         label: "OWLv2 Base Patch16 Ensemble (PyTorch · Open-Vocab)",
         shortLabel: "OWLv2 Base P16",
@@ -412,6 +424,21 @@ export function AutoAnnotateView() {
     const idLow = (selectedDetector?.id || "").toLowerCase();
     return idLow.includes("yoloe");
   }, [selectedDetector]);
+
+  const isCustomYoloDetector = useMemo(() => {
+    const idLow = (selectedDetector?.id || "").toLowerCase();
+    const engLow = (selectedDetector?.engine || "").toLowerCase();
+    return idLow.includes("yolov8") || engLow.includes("yolov8");
+  }, [selectedDetector]);
+
+  useEffect(() => {
+    if (!draftReady || !selectedDetector?.fixedClasses?.length) return;
+    const fixed = selectedDetector.fixedClasses;
+    setClassColors((prev) => {
+      if (!isPlaceholderClassList(prev)) return prev;
+      return buildDefaultClassColors(fixed, prev);
+    });
+  }, [draftReady, selectedDetector]);
 
   // Enforce zero-shot when selected detector uses open-vocab class prompts (e.g. YOLOE)
   useEffect(() => {
@@ -964,6 +991,13 @@ export function AutoAnnotateView() {
                     Schema ingestion: queries Class &amp; Color Notation chips directly with{" "}
                     {selectedDetector?.shortLabel || "OWLv2"} (pair with SAM 2.1 refiner for
                     polygons).
+                  </p>
+                )}
+                {isCustomYoloDetector && (
+                  <p className="mt-1.5 rounded-lg border border-emerald-500/30 bg-[#0F1714] px-2.5 py-1.5 text-[11px] leading-snug text-emerald-200">
+                    Custom fine-tuned YOLOv8 checkpoint (<code className="text-emerald-300">best.pt</code>):
+                    detects <code className="text-emerald-300">hand</code> directly without open-vocab text prompts;
+                    pair with SAM 2.1 refiner for polygons.
                   </p>
                 )}
               </label>

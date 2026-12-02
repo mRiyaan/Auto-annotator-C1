@@ -29,6 +29,7 @@ export interface AutoConnectionSessionCache {
   inspectInfo: RoboflowInspectResponse | null;
   fetchScope: AutoFetchScope;
   annotationStatusFilter: AutoAnnotationStatusFilter;
+  pullWithAnnotations: boolean;
   sourceBatchId: string;
   sourceAnnotationJobId: string;
   assigneeEmail: string;

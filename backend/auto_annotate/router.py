@@ -3,13 +3,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import re
 import shutil
 import threading
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, AsyncGenerator, Dict, List, Optional
+from typing import Any, AsyncGenerator, Dict, List, Optional, Sequence
 
 from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
@@ -37,6 +38,7 @@ from auto_annotate.schemas import (
     ManualSmartPrepareResponse,
     ManualSmartSelectRequest,
     ManualSmartSelectResponse,
+    ManualYoloBatchRequest,
     OutputMode,
     PushAcceptedRequest,
     PushAcceptedResponse,
@@ -48,10 +50,22 @@ from auto_annotate.schemas import (
     VisualEmbedBatchSearchRequest,
     VisualEmbedBuildRefsRequest,
     VisualEmbedBuildRefsResponse,
+    VisualEmbedRefSpec,
     VisualEmbedResetRequest,
     VisualEmbedResponse,
     VisualEmbedSearchRequest,
     VisualEmbedUndoRedoRequest,
+    VitAddNegativeRequest,
+    VitLoadPreviousRequest,
+    VitNegativePoolActionResponse,
+    VitNegPoolEntry,
+    VitPoolEntry,
+    VitPoolSaveRequest,
+    VitPoolStateResponse,
+    VitPrevClassRefSummary,
+    VitRemoveNegativeRequest,
+    VitUnloadPreviousRequest,
+    VitUnloadPreviousResponse,
 )
 from engines.florence_engine import florence_engine
 from engines.mlx_lora_engine import mlx_engine
@@ -155,17 +169,27 @@ def list_auto_models() -> AutoModelCatalogResponse:
 
         w_path = Path(entry["weight_path"])
         available = w_path.is_file()
+        is_custom_yolo = entry.get("engine") == "yolo_custom"
         detectors.append(
             {
                 "id": mid,
                 "label": entry["label"],
                 "shortLabel": entry["short_label"],
-                "engine": "PyTorch MPS",
+                "engine": "YOLOv8 PyTorch" if is_custom_yolo else "PyTorch MPS",
                 "quantization": entry["quantization"],
                 "available": available,
                 "supportsPolygon": bool(entry.get("supports_polygon", True)),
                 "supportsFewShot": bool(entry.get("supports_few_shot", False)),
-                "note": "Ready (.pt local weight)" if available else f"Missing {w_path.name}",
+                "fixedClasses": list(entry.get("fixed_classes") or []),
+                "note": (
+                    (
+                        "Ready (.pt custom fine-tuned weight)"
+                        if is_custom_yolo
+                        else "Ready (.pt local weight)"
+                    )
+                    if available
+                    else f"Missing {w_path.name}"
+                ),
             }
         )
 
@@ -343,6 +367,34 @@ async def create_auto_job(
             for idx, cname in enumerate(custom_classes)
         ]
 
+    fixed_classes = [
+        str(c).strip()
+        for c in (detector.get("fixed_classes") or [])
+        if str(c).strip()
+    ]
+    fixed_classes_applied = False
+    if fixed_classes and had_placeholder_only and not prompt_classes_applied:
+        custom_classes = list(fixed_classes)
+        fixed_classes_applied = True
+        first_color = (
+            custom_colors[0].color
+            if custom_colors
+            else aa_config.DEFAULT_CLASS_COLORS[0]
+        )
+        custom_colors = [
+            ClassColorEntry(
+                name=cname,
+                color=(
+                    first_color
+                    if idx == 0
+                    else aa_config.DEFAULT_CLASS_COLORS[
+                        idx % len(aa_config.DEFAULT_CLASS_COLORS)
+                    ]
+                ),
+            )
+            for idx, cname in enumerate(custom_classes)
+        ]
+
     now = datetime.now(timezone.utc)
     local_now = datetime.now()
     job_id = f"aa-{local_now.strftime('%m%d-%H%M%S')}-{uuid.uuid4().hex[:4]}"
@@ -374,7 +426,12 @@ async def create_auto_job(
         pulled_colors: List[ClassColorEntry],
         pulled_project_type: str,
     ) -> None:
-        if had_placeholder_only and not prompt_classes_applied and pulled_classes:
+        if (
+            had_placeholder_only
+            and not prompt_classes_applied
+            and not fixed_classes_applied
+            and pulled_classes
+        ):
             merged_classes = list(pulled_classes)
         else:
             merged_classes = (
@@ -401,6 +458,13 @@ async def create_auto_job(
             if cname.lower() not in color_by_lower:
                 color_by_lower[cname.lower()] = ClassColorEntry(
                     name=cname, color=palette[idx % len(palette)]
+                )
+        for fc in fixed_classes:
+            fc_key = fc.lower()
+            if fc_key not in color_by_lower:
+                color_by_lower[fc_key] = ClassColorEntry(
+                    name=fc,
+                    color=palette[len(color_by_lower) % len(palette)],
                 )
 
         if not custom_classes or had_placeholder_only:
@@ -442,6 +506,7 @@ async def create_auto_job(
             classes=custom_classes,
             classColors=custom_colors,
             fetchScope="rejected_retry",
+            pullWithAnnotations=False,
             parentJobId=src_job.id,
             sourceBatchId=src_job.sourceBatchId,
             sourceAnnotationJobId=src_job.sourceAnnotationJobId,
@@ -493,6 +558,7 @@ async def create_auto_job(
         classColors=custom_colors,
         fetchScope=fetchScope,
         annotationStatusFilter=annotationStatusFilter,
+        pullWithAnnotations=False,
         sourceBatchId=sourceBatchId.strip() or None,
         sourceAnnotationJobId=sourceAnnotationJobId.strip() or None,
         assigneeEmail=assigneeEmail.strip() or None,
@@ -556,6 +622,7 @@ async def create_auto_job(
                 assignee_email=assigneeEmail.strip() or None,
                 max_images=max(0, int(maxImages)),
                 batch_size=safe_batch_size,
+                pull_annotations=False,
                 progress_cb=_on_dl,
             )
 
@@ -630,6 +697,7 @@ def create_manual_fetch_job(body: ManualFetchJobRequest) -> AutoJobRecord:
         classColors=[],
         fetchScope=body.fetchScope,
         annotationStatusFilter=body.annotationStatusFilter,
+        pullWithAnnotations=bool(body.pullWithAnnotations),
         sourceBatchId=body.sourceBatchId.strip() or None,
         sourceAnnotationJobId=body.sourceAnnotationJobId.strip() or None,
         assigneeEmail=body.assigneeEmail.strip() or None,
@@ -684,6 +752,7 @@ def create_manual_fetch_job(body: ManualFetchJobRequest) -> AutoJobRecord:
                 assignee_email=body.assigneeEmail.strip() or None,
                 max_images=safe_max,
                 batch_size=safe_batch_size,
+                pull_annotations=bool(body.pullWithAnnotations),
                 progress_cb=_on_dl,
             )
 
@@ -702,6 +771,17 @@ def create_manual_fetch_job(body: ManualFetchJobRequest) -> AutoJobRecord:
                 if pulled.get("projectType") == "instance-segmentation"
                 else "bbox"
             )
+            total_pulled = 0
+            if body.pullWithAnnotations:
+                all_pulled_dets: List[AutoDetection] = []
+                for it_dict in pulled["items"]:
+                    it_dict["inferenceStatus"] = "completed"
+                    for raw_det in it_dict.get("detections") or []:
+                        all_pulled_dets.append(AutoDetection.model_validate(raw_det))
+                total_pulled = len(all_pulled_dets)
+                _append_detection_classes_to_job(job_now, all_pulled_dets)
+                if any(d.polygon and len(d.polygon) >= 3 for d in all_pulled_dets):
+                    job_now.outputMode = "both"
             job_now.status = "completed"
             job_now.errorMessage = None
             aa_db.upsert_job(job_now)
@@ -712,7 +792,11 @@ def create_manual_fetch_job(body: ManualFetchJobRequest) -> AutoJobRecord:
                 job_id,
                 status="completed",
                 progress_pct=100,
-                stage=f"Fetched {hydrated.totalImages} images",
+                stage=(
+                    f"Fetched {hydrated.totalImages} images ({total_pulled} existing annotations)"
+                    if body.pullWithAnnotations
+                    else f"Fetched {hydrated.totalImages} images"
+                ),
                 subtext="Ready in Manual Annotator",
                 job=hydrated,
             )
@@ -1017,6 +1101,69 @@ def manual_smart_select(
     )
 
 
+def _filter_non_duplicate_detections(
+    existing: Sequence[AutoDetection],
+    candidates: Sequence[AutoDetection],
+    iou_threshold: float = 0.50,
+) -> List[AutoDetection]:
+    """Suppress duplicate same-class detections 1-to-1 by symmetric IoU without blind IoMin containment."""
+    if not candidates:
+        return []
+    if not existing:
+        return list(candidates)
+
+    scored_pairs: List[tuple[float, float, int, int]] = []
+    moderate_iou = min(0.40, iou_threshold)
+    for ex_idx, ex in enumerate(existing):
+        ex_lbl = ex.label.strip().lower()
+        a = ex.bbox_2d
+        if len(a) != 4:
+            continue
+        cx_a = (a[0] + a[2]) / 2.0
+        cy_a = (a[1] + a[3]) / 2.0
+        diag_a = max(1.0, math.hypot(a[2] - a[0], a[3] - a[1]))
+        area_a = float(max(1, (a[2] - a[0]) * (a[3] - a[1])))
+
+        for cand_idx, cand in enumerate(candidates):
+            if cand.label.strip().lower() != ex_lbl:
+                continue
+            b = cand.bbox_2d
+            if len(b) != 4:
+                continue
+            iou = pytorch_engine._box_iou_1000(b, a)
+            if iou <= 0.0:
+                continue
+            cx_b = (b[0] + b[2]) / 2.0
+            cy_b = (b[1] + b[3]) / 2.0
+            diag_b = max(1.0, math.hypot(b[2] - b[0], b[3] - b[1]))
+            area_b = float(max(1, (b[2] - b[0]) * (b[3] - b[1])))
+            center_dist_ratio = math.hypot(cx_a - cx_b, cy_a - cy_b) / max(
+                diag_a, diag_b
+            )
+            area_ratio = min(area_a, area_b) / max(area_a, area_b)
+
+            is_dup = iou >= iou_threshold or (
+                iou >= moderate_iou
+                and center_dist_ratio <= 0.20
+                and area_ratio >= 0.50
+            )
+            if is_dup:
+                scored_pairs.append((iou, -center_dist_ratio, ex_idx, cand_idx))
+
+    scored_pairs.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    matched_ex: set[int] = set()
+    matched_cand: set[int] = set()
+    for _, _, ex_idx, cand_idx in scored_pairs:
+        if ex_idx in matched_ex or cand_idx in matched_cand:
+            continue
+        matched_ex.add(ex_idx)
+        matched_cand.add(cand_idx)
+
+    return [
+        cand for cand_idx, cand in enumerate(candidates) if cand_idx not in matched_cand
+    ]
+
+
 @router.post(
     "/jobs/{job_id}/items/{item_id}/find-objects",
     response_model=ManualFindObjectsResponse,
@@ -1040,6 +1187,44 @@ def manual_find_objects(
         )
 
     classes = [c.strip() for c in body.classes if c.strip()] or list(job.classes) or ["object"]
+
+    if body.detector == "yolov8-hand-detect":
+        det_entry = aa_config.PYTORCH_DETECTORS.get("yolov8-hand-detect")
+        w_path = Path(det_entry["weight_path"]) if det_entry and det_entry.get("weight_path") else None
+        if not det_entry or det_entry.get("engine") != "yolo_custom" or not w_path or not w_path.is_file():
+            raise HTTPException(
+                status_code=400,
+                detail="YOLOv8 Hand weights (yolov8_hand_best.pt) are missing on server.",
+            )
+        dets, meta = pytorch_engine.predict_yolo_custom(
+            model_id="yolov8-hand-detect",
+            image_path=img_path,
+            class_names=classes,
+            output_mode=body.outputMode,
+            conf_threshold=body.confThreshold,
+            iou_threshold=body.nmsIou,
+            id_prefix="yhand",
+        )
+        total_lat = float(meta.get("latency_s", 0.0))
+        engine_used = "yolov8-hand-best.pt"
+        if (
+            dets
+            and body.outputMode in ("polygon", "both")
+            and body.samRefinerId
+            and body.samRefinerId != "none"
+        ):
+            dets, sam_lat = pytorch_engine.refine_boxes_with_sam(
+                image_path=img_path,
+                detections=dets,
+                sam_refiner_id=body.samRefinerId,
+            )
+            total_lat = round(total_lat + sam_lat, 3)
+            engine_used = f"yolov8-hand+{body.samRefinerId}"
+        return ManualFindObjectsResponse(
+            detections=dets,
+            latencySec=total_lat,
+            engineUsed=engine_used,
+        )
 
     if body.detector == "yoloe":
         dets, meta = pytorch_engine.predict_yoloe(
@@ -1094,6 +1279,234 @@ def manual_find_objects(
     )
 
 
+@router.post("/jobs/{job_id}/find-objects/batch")
+async def manual_find_objects_batch(
+    job_id: str,
+    body: ManualYoloBatchRequest,
+    request: Request,
+) -> StreamingResponse:
+    """Run custom YOLOv8 Hand (best.pt) across a batch or queue and stream overlay progress."""
+    _validate_job_id(job_id)
+    job = aa_db.get_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found.")
+
+    det_entry = aa_config.PYTORCH_DETECTORS.get(body.modelId)
+    w_path = (
+        Path(det_entry["weight_path"])
+        if det_entry and det_entry.get("weight_path")
+        else None
+    )
+    if (
+        not det_entry
+        or det_entry.get("engine") != "yolo_custom"
+        or not w_path
+        or not w_path.is_file()
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Custom YOLO detector '{body.modelId}' is unavailable or missing weights.",
+        )
+
+    if body.samRefinerId and body.samRefinerId not in aa_config.SAM_REFINERS:
+        raise HTTPException(
+            status_code=400, detail=f"Unknown SAM refiner '{body.samRefinerId}'."
+        )
+
+    fixed_classes = [
+        str(c).strip()
+        for c in (det_entry.get("fixed_classes") or [])
+        if str(c).strip()
+    ] or ["hand"]
+    target_cls_lows = {c.lower() for c in fixed_classes}
+
+    all_entries = aa_db.get_all_items_with_paths(job_id)
+    if body.scope == "current_batch" and body.batchId and body.batchId != "all":
+        target_entries = [
+            e for e in all_entries if e["item"].batchId == body.batchId
+        ]
+    elif body.scope == "item_ids":
+        wanted = set(body.itemIds)
+        target_entries = [e for e in all_entries if e["item"].id in wanted]
+    else:
+        target_entries = all_entries
+
+    if body.skipAnnotated:
+        target_entries = [
+            e
+            for e in target_entries
+            if not any(
+                d.label.strip().lower() in target_cls_lows
+                for d in e["item"].detections
+            )
+        ]
+
+    output_mode: str = "both" if body.useSamMasks else "bbox"
+
+    async def _ndjson_stream() -> AsyncGenerator[str, None]:
+        total = len(target_entries)
+        total_added = 0
+        items_with_matches = 0
+
+        for idx, entry in enumerate(target_entries, start=1):
+            if await request.is_disconnected():
+                break
+
+            item: AutoItemRecord = entry["item"]
+            img_path = Path(entry["localPath"])
+            if not img_path.is_file():
+                yield json.dumps(
+                    {
+                        "type": "progress",
+                        "done": idx,
+                        "total": total,
+                        "itemId": item.id,
+                        "filename": item.filename,
+                        "matchedCount": 0,
+                        "addedCount": 0,
+                        "totalAdded": total_added,
+                        "itemsWithMatches": items_with_matches,
+                        "detections": [],
+                        "item": None if body.previewOnly else item.model_dump(),
+                    }
+                ) + "\n"
+                continue
+
+            matches, _ = await asyncio.to_thread(
+                pytorch_engine.predict_yolo_custom,
+                model_id=body.modelId,
+                image_path=img_path,
+                class_names=job.classes,
+                output_mode=output_mode,
+                conf_threshold=body.confThreshold,
+                iou_threshold=body.nmsIou,
+                id_prefix=f"yhand-{item.id}",
+            )
+            if (
+                matches
+                and body.useSamMasks
+                and body.samRefinerId
+                and body.samRefinerId != "none"
+            ):
+                matches, _ = await asyncio.to_thread(
+                    pytorch_engine.refine_boxes_with_sam,
+                    image_path=img_path,
+                    detections=matches,
+                    sam_refiner_id=body.samRefinerId,
+                )
+
+            if body.previewOnly:
+                if body.mergeMode == "replace_class":
+                    staged_matches = list(matches)
+                else:
+                    staged_matches = _filter_non_duplicate_detections(
+                        item.detections,
+                        matches,
+                        iou_threshold=body.dedupeIou,
+                    )
+                if staged_matches:
+                    items_with_matches += 1
+                    total_added += len(staged_matches)
+                yield json.dumps(
+                    {
+                        "type": "progress",
+                        "done": idx,
+                        "total": total,
+                        "itemId": item.id,
+                        "filename": item.filename,
+                        "matchedCount": len(matches),
+                        "addedCount": len(staged_matches),
+                        "totalAdded": total_added,
+                        "itemsWithMatches": items_with_matches,
+                        "detections": [d.model_dump() for d in staged_matches],
+                        "item": None,
+                    }
+                ) + "\n"
+                continue
+
+            if matches:
+                items_with_matches += 1
+
+            if body.mergeMode == "replace_class":
+                kept_existing = [
+                    d
+                    for d in item.detections
+                    if d.label.strip().lower() not in target_cls_lows
+                ]
+                removed_cnt = len(item.detections) - len(kept_existing)
+                next_dets = [*kept_existing, *matches]
+                added_cnt = len(matches)
+                changed = added_cnt > 0 or removed_cnt > 0
+            else:
+                unique_new = _filter_non_duplicate_detections(
+                    item.detections,
+                    matches,
+                    iou_threshold=body.dedupeIou,
+                )
+                next_dets = [*item.detections, *unique_new]
+                added_cnt = len(unique_new)
+                changed = added_cnt > 0
+
+            latest_item = item
+            if changed:
+                total_added += added_cnt
+                updated = aa_db.update_item_review(
+                    job_id,
+                    item.id,
+                    review_status=item.reviewStatus,
+                    reject_reason=item.rejectReason,
+                    detections=next_dets,
+                )
+                if updated:
+                    latest_item = updated["item"]
+                    hydrated = aa_db.get_job(job_id)
+                    if hydrated:
+                        _append_detection_classes_to_job(hydrated, matches)
+                        if latest_item.reviewStatus == "accepted":
+                            all_items_now = aa_db.list_items(job_id)
+                            accepted_dir = rf_service.sync_single_item_to_disk(
+                                job=hydrated,
+                                item=latest_item,
+                                local_path=updated["localPath"],
+                                all_items=all_items_now,
+                            )
+                            hydrated.localAcceptedDir = accepted_dir
+                        aa_db.upsert_job(hydrated)
+
+            yield json.dumps(
+                {
+                    "type": "progress",
+                    "done": idx,
+                    "total": total,
+                    "itemId": latest_item.id,
+                    "filename": latest_item.filename,
+                    "matchedCount": len(matches),
+                    "addedCount": added_cnt,
+                    "totalAdded": total_added,
+                    "itemsWithMatches": items_with_matches,
+                    "item": latest_item.model_dump(),
+                }
+            ) + "\n"
+
+        final_job = None if body.previewOnly else aa_db.get_job(job_id)
+        yield json.dumps(
+            {
+                "type": "done",
+                "done": total,
+                "total": total,
+                "totalAdded": total_added,
+                "itemsWithMatches": items_with_matches,
+                "job": final_job.model_dump() if final_job else None,
+            }
+        ) + "\n"
+
+    return StreamingResponse(
+        _ndjson_stream(),
+        media_type="application/x-ndjson",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
 @router.post(
     "/jobs/{job_id}/items/{item_id}/visual-embed/add",
     response_model=VisualEmbedResponse,
@@ -1137,11 +1550,25 @@ def visual_embed_add_exemplar(
             use_sam_masks=body.useSamMasks,
             sam_refiner_id=body.samRefinerId,
             complexity=body.complexity,
+            roboflow_image_id=entry["item"].roboflowImageId,
         )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    if body.polarity == "negative":
+        neg_bbox = body.bbox if (body.bbox and len(body.bbox) == 4) else out.get("matchedBox")
+        if neg_bbox and len(neg_bbox) == 4:
+            aa_db.add_job_vit_neg_entry(
+                job_id,
+                item_id,
+                body.label.strip() or "object",
+                neg_bbox,
+                neg_id=out.get("exemplarId"),
+            )
+            if out.get("queryId"):
+                _promote_query_to_prev_class_refs(job, out["queryId"], body.targetClasses)
 
     return VisualEmbedResponse(**out)
 
@@ -1211,6 +1638,579 @@ def visual_embed_reset_query(
     return {"ok": True}
 
 
+def _collect_ref_specs_for_job(
+    *,
+    all_entries: List[Dict[str, Any]],
+    entry_by_id: Dict[str, Dict[str, Any]],
+    references: List[Any],
+    auto_from_annotated: bool,
+    auto_scope: str,
+    batch_id: Optional[str],
+    allowed_classes: Optional[set[str]],
+) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    ref_specs: List[Dict[str, Any]] = []
+    pool_entries: List[Dict[str, Any]] = []
+
+    if auto_from_annotated:
+        for entry in all_entries:
+            item = entry["item"]
+            if len(item.detections) == 0:
+                continue
+            if (
+                auto_scope == "current_batch"
+                and batch_id
+                and batch_id != "all"
+                and item.batchId != batch_id
+            ):
+                continue
+            if auto_scope == "accepted_only" and item.reviewStatus != "accepted":
+                continue
+            img_path = Path(entry["localPath"])
+            if not img_path.is_file():
+                continue
+            boxes: List[tuple[List[int], str]] = []
+            for det in item.detections:
+                if len(det.bbox_2d) != 4:
+                    continue
+                lbl = det.label.strip() or "object"
+                if allowed_classes is not None and lbl.lower() not in allowed_classes:
+                    continue
+                boxes.append((list(det.bbox_2d), lbl))
+                pool_entries.append(
+                    {
+                        "itemId": item.id,
+                        "detectionId": det.id,
+                        "label": lbl,
+                        "bbox_2d": list(det.bbox_2d),
+                    }
+                )
+            if boxes:
+                ref_specs.append(
+                    {
+                        "itemId": item.id,
+                        "imagePath": img_path,
+                        "roboflowImageId": item.roboflowImageId,
+                        "filename": item.filename,
+                        "boxes": boxes,
+                    }
+                )
+    else:
+        for spec in references:
+            entry = entry_by_id.get(spec.itemId)
+            if not entry:
+                continue
+            item = entry["item"]
+            img_path = Path(entry["localPath"])
+            if not img_path.is_file():
+                continue
+            source_dets = (
+                list(spec.inlineDetections)
+                if spec.inlineDetections
+                else list(item.detections)
+            )
+            wanted_ids = {did for did in (spec.detectionIds or []) if did}
+            if wanted_ids:
+                source_dets = [d for d in source_dets if d.id in wanted_ids]
+            boxes = []
+            for det in source_dets:
+                if len(det.bbox_2d) != 4:
+                    continue
+                lbl = det.label.strip() or "object"
+                if allowed_classes is not None and lbl.lower() not in allowed_classes:
+                    continue
+                boxes.append((list(det.bbox_2d), lbl))
+                pool_entries.append(
+                    {
+                        "itemId": item.id,
+                        "detectionId": det.id,
+                        "label": lbl,
+                        "bbox_2d": list(det.bbox_2d),
+                    }
+                )
+            if boxes:
+                ref_specs.append(
+                    {
+                        "itemId": item.id,
+                        "imagePath": img_path,
+                        "roboflowImageId": item.roboflowImageId,
+                        "filename": item.filename,
+                        "boxes": boxes,
+                    }
+                )
+    return ref_specs, pool_entries
+
+
+def _persist_pool_safely(
+    *,
+    job_id: str,
+    entry_by_id: Dict[str, Dict[str, Any]],
+    new_entries: List[Dict[str, Any]],
+    allowed_classes: Optional[set[str]],
+) -> None:
+    if allowed_classes is None:
+        aa_db.replace_job_vit_ref_pool(job_id, new_entries)
+        return
+    # Preserve pooled boxes belonging to classes currently unchecked in Target Classes
+    existing_map = aa_db.get_job_vit_ref_pool(job_id)
+    merged: List[Dict[str, Any]] = []
+    for iid, det_ids in existing_map.items():
+        entry = entry_by_id.get(iid)
+        if not entry:
+            continue
+        det_by_id = {d.id: d for d in entry["item"].detections}
+        for did in det_ids:
+            det = det_by_id.get(did)
+            if not det:
+                continue
+            lbl = det.label.strip() or "object"
+            if lbl.lower() not in allowed_classes:
+                merged.append(
+                    {
+                        "itemId": iid,
+                        "detectionId": det.id,
+                        "label": lbl,
+                        "bbox_2d": list(det.bbox_2d),
+                    }
+                )
+    merged.extend(new_entries)
+    aa_db.replace_job_vit_ref_pool(job_id, merged)
+
+
+def _collect_neg_specs_for_job(
+    *,
+    job_id: str,
+    entry_by_id: Dict[str, Dict[str, Any]],
+    allowed_classes: Optional[set[str]],
+) -> List[Dict[str, Any]]:
+    neg_rows = aa_db.get_job_vit_neg_pool(job_id)
+    neg_specs: List[Dict[str, Any]] = []
+    for row in neg_rows:
+        iid = str(row.get("itemId") or "").strip()
+        bbox = row.get("bbox_2d")
+        if not isinstance(bbox, list) or len(bbox) != 4:
+            continue
+        clean_lbl = (str(row.get("label") or "").strip()) or "object"
+        if allowed_classes is not None and clean_lbl.lower() not in allowed_classes:
+            continue
+        entry = entry_by_id.get(iid)
+        if not entry:
+            continue
+        img_path = Path(entry["localPath"])
+        if not img_path.is_file():
+            continue
+        item = entry["item"]
+        neg_specs.append(
+            {
+                "negId": str(row.get("id") or ""),
+                "itemId": iid,
+                "imagePath": img_path,
+                "roboflowImageId": item.roboflowImageId,
+                "filename": item.filename,
+                "label": clean_lbl,
+                "bbox_2d": list(bbox),
+            }
+        )
+    return neg_specs
+
+
+def _to_neg_pool_models(rows: List[Dict[str, Any]]) -> List[VitNegPoolEntry]:
+    return [
+        VitNegPoolEntry(
+            id=str(r["id"]),
+            itemId=str(r["itemId"]),
+            seqIndex=int(r.get("seqIndex") or 0),
+            filename=str(r.get("filename") or r["itemId"]),
+            label=str(r.get("label") or "object"),
+            bbox_2d=[int(v) for v in (r.get("bbox_2d") or [])],
+            createdAtIso=str(r.get("createdAtIso") or ""),
+        )
+        for r in rows
+    ]
+
+
+def _fallback_refs_from_db_pool(job_id: str) -> List[VisualEmbedRefSpec]:
+    raw_pool = aa_db.get_job_vit_ref_pool(job_id)
+    return [
+        VisualEmbedRefSpec(itemId=iid, detectionIds=dids)
+        for iid, dids in raw_pool.items()
+        if dids
+    ]
+
+
+def _resolve_job_prev_entries(
+    job: AutoJobRecord,
+    target_owl_id: str,
+    allowed_classes: Optional[set[str]],
+    include_previous: Optional[bool],
+) -> tuple[bool, Dict[str, Dict[str, Any]]]:
+    class_keys = list(allowed_classes) if allowed_classes is not None else None
+    if include_previous is False:
+        aa_db.set_job_vit_prev_checkpoint_enabled(job.id, target_owl_id, False)
+        return False, {}
+
+    ckpt_active, ckpt_entries = aa_db.load_job_vit_prev_checkpoint_vectors(
+        job.id,
+        target_owl_id,
+        class_keys=class_keys,
+        active_only=True,
+    )
+    if ckpt_active:
+        return True, ckpt_entries
+
+    if include_previous is True:
+        activated = aa_db.activate_job_vit_prev_checkpoint(
+            job.id,
+            job.projectSlug,
+            target_owl_id,
+            class_keys=class_keys,
+        )
+        return bool(activated), activated
+
+    return False, {}
+
+
+def _promote_query_to_prev_class_refs(
+    job: AutoJobRecord, query_id: str, target_classes: Optional[List[str]]
+) -> None:
+    if not job.projectSlug.strip() or not query_id:
+        return
+    owl_id, cls_vecs = pytorch_engine.get_session_class_vectors(
+        query_id, target_classes=target_classes
+    )
+    for info in cls_vecs.values():
+        vecs = info.get("vectors") or []
+        if not vecs:
+            continue
+        aa_db.save_prev_class_ref(
+            project_slug=job.projectSlug,
+            owl_model_id=owl_id,
+            class_label=info["label"],
+            source_job_id=job.id,
+            vectors=vecs,
+            meta_entries=info.get("meta") or [],
+            neg_vectors=info.get("negVectors") or [],
+            neg_meta_entries=info.get("negMeta") or [],
+        )
+
+
+@router.get(
+    "/jobs/{job_id}/visual-embed/pool",
+    response_model=VitPoolStateResponse,
+)
+def get_visual_ref_pool_state(
+    job_id: str, owl_model_id: Optional[str] = None
+) -> VitPoolStateResponse:
+    _validate_job_id(job_id)
+    job = aa_db.get_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found.")
+
+    try:
+        resolved_owl_id = aa_config.resolve_owlv2_model_id(owl_model_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    raw_pool = aa_db.get_job_vit_ref_pool(job_id)
+    items = aa_db.list_items(job_id)
+    valid_det_ids_by_item = {it.id: {d.id for d in it.detections} for it in items}
+    clean_pool: Dict[str, List[str]] = {}
+    total_boxes = 0
+    for iid, det_ids in raw_pool.items():
+        valid_set = valid_det_ids_by_item.get(iid)
+        if not valid_set:
+            continue
+        kept = [did for did in det_ids if did in valid_set]
+        if kept:
+            clean_pool[iid] = kept
+            total_boxes += len(kept)
+
+    neg_rows = aa_db.get_job_vit_neg_pool(job_id)
+    neg_models = _to_neg_pool_models(neg_rows)
+
+    prev_rows = aa_db.list_prev_class_refs(job.projectSlug, resolved_owl_id)
+    prev_summaries = [
+        VitPrevClassRefSummary(
+            **row,
+            isSameJob=(row["sourceJobId"] == job.id),
+        )
+        for row in prev_rows
+    ]
+    ckpt_summary = aa_db.get_job_vit_prev_checkpoint_summary(job.id, resolved_owl_id)
+    return VitPoolStateResponse(
+        jobId=job.id,
+        owlModelId=resolved_owl_id,
+        refsByItem=clean_pool,
+        totalBoxes=total_boxes,
+        negativeRefs=neg_models,
+        totalNegatives=len(neg_models),
+        previousClassRefs=prev_summaries,
+        usePreviousCheckpoint=bool(ckpt_summary["usePrevious"]),
+        checkpointSourceJobId=str(ckpt_summary["sourceJobId"]),
+        checkpointExemplarCount=int(ckpt_summary["exemplarCount"]),
+        checkpointNegCount=int(ckpt_summary["negCount"]),
+        checkpointClasses=list(ckpt_summary["classes"]),
+    )
+
+
+@router.put("/jobs/{job_id}/visual-embed/pool")
+def save_visual_ref_pool_state(
+    job_id: str, body: VitPoolSaveRequest
+) -> Dict[str, Any]:
+    _validate_job_id(job_id)
+    job = aa_db.get_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found.")
+
+    entries = [e.model_dump() for e in body.entries]
+    aa_db.replace_job_vit_ref_pool(job_id, entries)
+    return {"ok": True, "totalBoxes": len(entries)}
+
+
+@router.post(
+    "/jobs/{job_id}/items/{item_id}/visual-embed/negatives",
+    response_model=VitNegativePoolActionResponse,
+)
+async def add_visual_ref_negative(
+    job_id: str, item_id: str, body: VitAddNegativeRequest
+) -> VitNegativePoolActionResponse:
+    _validate_job_id(job_id)
+    job = aa_db.get_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found.")
+    if len(body.bbox) != 4:
+        raise HTTPException(status_code=400, detail="Draw a 4-coordinate bounding box to add a negative.")
+
+    all_entries = aa_db.get_all_items_with_paths(job_id)
+    entry_by_id = {e["item"].id: e for e in all_entries}
+    item_entry = entry_by_id.get(item_id)
+    if not item_entry:
+        raise HTTPException(status_code=404, detail=f"Item '{item_id}' not found.")
+    img_path = Path(item_entry["localPath"])
+    if not img_path.is_file():
+        raise HTTPException(
+            status_code=404, detail=f"Local image file missing for item '{item_id}'."
+        )
+
+    try:
+        owl_model_id = (
+            aa_config.resolve_owlv2_model_id(body.owlModelId)
+            if body.owlModelId
+            else None
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    target_owl_id = aa_config.resolve_owlv2_model_id(owl_model_id)
+
+    clean_label = (body.label or "").strip() or "object"
+    try:
+        created_row = aa_db.add_job_vit_neg_entry(
+            job_id=job_id,
+            item_id=item_id,
+            label=clean_label,
+            bbox_2d=body.bbox,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    allowed_classes = pytorch_engine._normalize_target_classes(body.targetClasses)
+    has_live_session = bool(body.queryId and pytorch_engine.has_visual_query(body.queryId))
+
+    if has_live_session:
+        neg_spec = {
+            "negId": created_row["id"],
+            "itemId": item_id,
+            "imagePath": img_path,
+            "roboflowImageId": item_entry["item"].roboflowImageId,
+            "filename": item_entry["item"].filename,
+            "label": clean_label,
+            "bbox_2d": list(created_row["bbox_2d"]),
+        }
+        out = await asyncio.to_thread(
+            pytorch_engine.embed_and_add_pool_negative,
+            query_id=body.queryId,
+            neg_spec=neg_spec,
+            owl_model_id=target_owl_id,
+            target_classes=body.targetClasses,
+            search_image_path=img_path,
+            threshold=body.threshold,
+            min_objectness=body.minObjectness,
+            nms_iou=body.nmsIou,
+            use_sam_masks=body.useSamMasks,
+            sam_refiner_id=body.samRefinerId,
+            complexity=body.complexity,
+        )
+    else:
+        raw_pool = aa_db.get_job_vit_ref_pool(job_id)
+        hydrate_specs: List[Dict[str, Any]] = []
+        for iid, det_ids in raw_pool.items():
+            e = entry_by_id.get(iid)
+            if not e or not Path(e["localPath"]).is_file():
+                continue
+            det_map = {d.id: d for d in e["item"].detections}
+            boxes: List[tuple[List[int], str]] = []
+            for did in det_ids:
+                det = det_map.get(did)
+                if not det or len(det.bbox_2d) != 4:
+                    continue
+                lbl = det.label.strip() or "object"
+                if allowed_classes is not None and lbl.lower() not in allowed_classes:
+                    continue
+                boxes.append((list(det.bbox_2d), lbl))
+            if boxes:
+                hydrate_specs.append(
+                    {
+                        "itemId": iid,
+                        "imagePath": Path(e["localPath"]),
+                        "roboflowImageId": e["item"].roboflowImageId,
+                        "filename": e["item"].filename,
+                        "boxes": boxes,
+                    }
+                )
+        using_prev, prev_entries = _resolve_job_prev_entries(
+            job, target_owl_id, allowed_classes, body.includePrevious
+        )
+
+        if hydrate_specs or prev_entries:
+            all_neg_specs = _collect_neg_specs_for_job(
+                job_id=job_id,
+                entry_by_id=entry_by_id,
+                allowed_classes=allowed_classes,
+            )
+            build_out = await asyncio.to_thread(
+                pytorch_engine.build_visual_ref_bank,
+                query_id=body.queryId,
+                replace=True,
+                owl_model_id=target_owl_id,
+                ref_specs=hydrate_specs,
+                neg_specs=all_neg_specs,
+                target_classes=body.targetClasses,
+                search_image_path=img_path,
+                threshold=body.threshold,
+                min_objectness=body.minObjectness,
+                nms_iou=body.nmsIou,
+                use_sam_masks=body.useSamMasks,
+                sam_refiner_id=body.samRefinerId,
+                complexity=body.complexity,
+                previous_class_entries=prev_entries if using_prev else {},
+                preserve_drawn=True,
+            )
+            out = {
+                "queryId": build_out["queryId"],
+                "exemplarId": created_row["id"],
+                "owlModelId": build_out["owlModelId"],
+                "canUndo": False,
+                "canRedo": False,
+                "detections": build_out["detections"],
+                "topScore": build_out["topScore"],
+                "topObjectness": build_out["topObjectness"],
+                "matchedIou": None,
+                "matchedBox": list(created_row["bbox_2d"]),
+                "positivesCount": build_out["totalExemplars"],
+                "negativesCount": build_out["totalNegatives"],
+                "classes": build_out["classes"],
+                "latencySec": build_out["latencySec"],
+                "cached": build_out.get("newlyEmbeddedImages", 0) == 0,
+                "engineUsed": build_out["engineUsed"],
+            }
+        else:
+            neg_spec = {
+                "negId": created_row["id"],
+                "itemId": item_id,
+                "imagePath": img_path,
+                "roboflowImageId": item_entry["item"].roboflowImageId,
+                "filename": item_entry["item"].filename,
+                "label": clean_label,
+                "bbox_2d": list(created_row["bbox_2d"]),
+            }
+            out = await asyncio.to_thread(
+                pytorch_engine.embed_and_add_pool_negative,
+                query_id=None,
+                neg_spec=neg_spec,
+                owl_model_id=target_owl_id,
+                target_classes=body.targetClasses,
+                search_image_path=None,
+                threshold=body.threshold,
+                min_objectness=body.minObjectness,
+                nms_iou=body.nmsIou,
+                use_sam_masks=body.useSamMasks,
+                sam_refiner_id=body.samRefinerId,
+                complexity=body.complexity,
+            )
+
+    if out.get("queryId") and out.get("positivesCount", 0) > 0:
+        _promote_query_to_prev_class_refs(job, out["queryId"], body.targetClasses)
+
+    all_neg_models = _to_neg_pool_models(aa_db.get_job_vit_neg_pool(job_id))
+    created_model = _to_neg_pool_models([created_row])[0]
+    if not out.get("queryId"):
+        out["negativesCount"] = len(all_neg_models)
+    return VitNegativePoolActionResponse(
+        **out,
+        negativeRef=created_model,
+        negativeRefs=all_neg_models,
+    )
+
+
+@router.post(
+    "/jobs/{job_id}/visual-embed/negatives/remove",
+    response_model=VitNegativePoolActionResponse,
+)
+async def remove_visual_ref_negative(
+    job_id: str, body: VitRemoveNegativeRequest
+) -> VitNegativePoolActionResponse:
+    _validate_job_id(job_id)
+    job = aa_db.get_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found.")
+
+    try:
+        owl_model_id = (
+            aa_config.resolve_owlv2_model_id(body.owlModelId)
+            if body.owlModelId
+            else None
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    target_owl_id = aa_config.resolve_owlv2_model_id(owl_model_id)
+
+    if body.clearAll:
+        aa_db.clear_job_vit_neg_pool(job_id)
+    elif body.negId:
+        aa_db.delete_job_vit_neg_entry(job_id, body.negId)
+
+    search_path: Optional[Path] = None
+    if body.searchItemId:
+        s_entry = aa_db.get_item_with_path(job_id, body.searchItemId)
+        if s_entry and Path(s_entry["localPath"]).is_file():
+            search_path = Path(s_entry["localPath"])
+
+    out = await asyncio.to_thread(
+        pytorch_engine.remove_pool_negative,
+        query_id=body.queryId,
+        neg_id=body.negId,
+        clear_all=body.clearAll,
+        owl_model_id=target_owl_id,
+        target_classes=body.targetClasses,
+        search_image_path=search_path,
+        threshold=body.threshold,
+        min_objectness=body.minObjectness,
+        nms_iou=body.nmsIou,
+        use_sam_masks=body.useSamMasks,
+        sam_refiner_id=body.samRefinerId,
+        complexity=body.complexity,
+    )
+
+    if out.get("queryId") and out.get("positivesCount", 0) > 0:
+        _promote_query_to_prev_class_refs(job, out["queryId"], body.targetClasses)
+
+    all_neg_models = _to_neg_pool_models(aa_db.get_job_vit_neg_pool(job_id))
+    return VitNegativePoolActionResponse(
+        **out,
+        negativeRef=None,
+        negativeRefs=all_neg_models,
+    )
+
+
 @router.post(
     "/jobs/{job_id}/visual-embed/build-references",
     response_model=VisualEmbedBuildRefsResponse,
@@ -1233,69 +2233,36 @@ async def build_visual_references(
             detail="Select at least one target class to index into the ViT Reference Bank.",
         )
 
-    ref_specs: List[Dict[str, Any]] = []
-    if body.autoFromAnnotated:
-        for entry in all_entries:
-            item = entry["item"]
-            if len(item.detections) == 0:
-                continue
-            if (
-                body.autoScope == "current_batch"
-                and body.batchId
-                and body.batchId != "all"
-                and item.batchId != body.batchId
-            ):
-                continue
-            if body.autoScope == "accepted_only" and item.reviewStatus != "accepted":
-                continue
-            img_path = Path(entry["localPath"])
-            if not img_path.is_file():
-                continue
-            boxes = [
-                (list(det.bbox_2d), det.label.strip() or "object")
-                for det in item.detections
-                if len(det.bbox_2d) == 4
-                and (
-                    allowed_classes is None
-                    or (det.label.strip() or "object").lower() in allowed_classes
-                )
-            ]
-            if boxes:
-                ref_specs.append(
-                    {"itemId": item.id, "imagePath": img_path, "boxes": boxes}
-                )
-    else:
-        for spec in body.references:
-            entry = entry_by_id.get(spec.itemId)
-            if not entry:
-                continue
-            item = entry["item"]
-            img_path = Path(entry["localPath"])
-            if not img_path.is_file():
-                continue
-            source_dets = (
-                list(spec.inlineDetections)
-                if spec.inlineDetections
-                else list(item.detections)
-            )
-            wanted_ids = {did for did in (spec.detectionIds or []) if did}
-            if wanted_ids:
-                source_dets = [d for d in source_dets if d.id in wanted_ids]
-            boxes = [
-                (list(det.bbox_2d), det.label.strip() or "object")
-                for det in source_dets
-                if len(det.bbox_2d) == 4
-                and (
-                    allowed_classes is None
-                    or (det.label.strip() or "object").lower() in allowed_classes
-                )
-            ]
-            if boxes:
-                ref_specs.append(
-                    {"itemId": item.id, "imagePath": img_path, "boxes": boxes}
-                )
+    try:
+        owl_model_id = (
+            aa_config.resolve_owlv2_model_id(body.owlModelId)
+            if body.owlModelId
+            else None
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    if not ref_specs:
+    target_owl_id = aa_config.resolve_owlv2_model_id(owl_model_id)
+    ref_specs, pool_entries = _collect_ref_specs_for_job(
+        all_entries=all_entries,
+        entry_by_id=entry_by_id,
+        references=body.references,
+        auto_from_annotated=body.autoFromAnnotated,
+        auto_scope=body.autoScope,
+        batch_id=body.batchId,
+        allowed_classes=allowed_classes,
+    )
+    neg_specs = _collect_neg_specs_for_job(
+        job_id=job_id,
+        entry_by_id=entry_by_id,
+        allowed_classes=allowed_classes,
+    )
+
+    using_prev, prev_entries = _resolve_job_prev_entries(
+        job, target_owl_id, allowed_classes, body.includePrevious
+    )
+
+    if not ref_specs and not prev_entries:
         detail_msg = (
             "No annotated boxes match the selected target classes."
             if allowed_classes is not None
@@ -1310,17 +2277,13 @@ async def build_visual_references(
             search_path = Path(s_entry["localPath"])
 
     try:
-        owl_model_id = (
-            aa_config.resolve_owlv2_model_id(body.owlModelId)
-            if body.owlModelId
-            else None
-        )
         out = await asyncio.to_thread(
             pytorch_engine.build_visual_ref_bank,
             query_id=body.queryId,
             replace=body.replace,
-            owl_model_id=owl_model_id,
+            owl_model_id=target_owl_id,
             ref_specs=ref_specs,
+            neg_specs=neg_specs,
             target_classes=body.targetClasses,
             search_image_path=search_path,
             threshold=body.threshold,
@@ -1329,13 +2292,197 @@ async def build_visual_references(
             use_sam_masks=body.useSamMasks,
             sam_refiner_id=body.samRefinerId,
             complexity=body.complexity,
+            previous_class_entries=prev_entries if using_prev else {},
+            preserve_drawn=body.preserveDrawn,
         )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    if body.savePool and ref_specs:
+        _persist_pool_safely(
+            job_id=job_id,
+            entry_by_id=entry_by_id,
+            new_entries=pool_entries,
+            allowed_classes=allowed_classes,
+        )
+
+    if body.saveAsPrevious:
+        _promote_query_to_prev_class_refs(job, out["queryId"], body.targetClasses)
+
     return VisualEmbedBuildRefsResponse(**out)
+
+
+@router.post(
+    "/jobs/{job_id}/visual-embed/load-previous",
+    response_model=VisualEmbedBuildRefsResponse,
+)
+async def load_previous_visual_refs(
+    job_id: str, body: VitLoadPreviousRequest
+) -> VisualEmbedBuildRefsResponse:
+    _validate_job_id(job_id)
+    job = aa_db.get_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found.")
+
+    allowed_classes = pytorch_engine._normalize_target_classes(body.targetClasses)
+    if allowed_classes is not None and not allowed_classes:
+        raise HTTPException(
+            status_code=400,
+            detail="Select at least one target class before loading previous references.",
+        )
+
+    try:
+        target_owl_id = aa_config.resolve_owlv2_model_id(body.owlModelId)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    prev_entries = aa_db.activate_job_vit_prev_checkpoint(
+        job.id,
+        job.projectSlug,
+        target_owl_id,
+        class_keys=list(allowed_classes) if allowed_classes is not None else None,
+    )
+    if not prev_entries:
+        raise HTTPException(
+            status_code=404,
+            detail="No previous class references saved for this project and OWLv2 model.",
+        )
+
+    all_entries = aa_db.get_all_items_with_paths(job_id)
+    entry_by_id = {e["item"].id: e for e in all_entries}
+    eff_references = body.references if body.references else _fallback_refs_from_db_pool(job_id)
+    ref_specs, _ = _collect_ref_specs_for_job(
+        all_entries=all_entries,
+        entry_by_id=entry_by_id,
+        references=eff_references,
+        auto_from_annotated=False,
+        auto_scope="all_batches",
+        batch_id=None,
+        allowed_classes=allowed_classes,
+    )
+    neg_specs = _collect_neg_specs_for_job(
+        job_id=job_id,
+        entry_by_id=entry_by_id,
+        allowed_classes=allowed_classes,
+    )
+
+    search_path: Optional[Path] = None
+    if body.searchItemId:
+        s_entry = entry_by_id.get(body.searchItemId)
+        if s_entry and Path(s_entry["localPath"]).is_file():
+            search_path = Path(s_entry["localPath"])
+
+    try:
+        out = await asyncio.to_thread(
+            pytorch_engine.build_visual_ref_bank,
+            query_id=body.queryId,
+            replace=True,
+            owl_model_id=target_owl_id,
+            ref_specs=ref_specs,
+            neg_specs=neg_specs,
+            target_classes=body.targetClasses,
+            search_image_path=search_path,
+            threshold=body.threshold,
+            min_objectness=body.minObjectness,
+            nms_iou=body.nmsIou,
+            use_sam_masks=body.useSamMasks,
+            sam_refiner_id=body.samRefinerId,
+            complexity=body.complexity,
+            previous_class_entries=prev_entries,
+            preserve_drawn=True,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    if ref_specs or neg_specs:
+        _promote_query_to_prev_class_refs(job, out["queryId"], body.targetClasses)
+
+    return VisualEmbedBuildRefsResponse(**out)
+
+
+@router.post(
+    "/jobs/{job_id}/visual-embed/unload-previous",
+    response_model=VitUnloadPreviousResponse,
+)
+async def unload_previous_visual_refs(
+    job_id: str, body: VitUnloadPreviousRequest
+) -> VitUnloadPreviousResponse:
+    _validate_job_id(job_id)
+    job = aa_db.get_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found.")
+
+    try:
+        target_owl_id = aa_config.resolve_owlv2_model_id(body.owlModelId)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    aa_db.set_job_vit_prev_checkpoint_enabled(job.id, target_owl_id, False)
+
+    allowed_classes = pytorch_engine._normalize_target_classes(body.targetClasses)
+    all_entries = aa_db.get_all_items_with_paths(job_id)
+    entry_by_id = {e["item"].id: e for e in all_entries}
+    eff_references = body.references if body.references else _fallback_refs_from_db_pool(job_id)
+    ref_specs, _ = _collect_ref_specs_for_job(
+        all_entries=all_entries,
+        entry_by_id=entry_by_id,
+        references=eff_references,
+        auto_from_annotated=False,
+        auto_scope="all_batches",
+        batch_id=None,
+        allowed_classes=allowed_classes,
+    )
+    neg_specs = _collect_neg_specs_for_job(
+        job_id=job_id,
+        entry_by_id=entry_by_id,
+        allowed_classes=allowed_classes,
+    )
+
+    if not ref_specs:
+        if body.queryId:
+            pytorch_engine.reset_visual_query(body.queryId)
+        return VitUnloadPreviousResponse(ok=True, hasActiveQuery=False, buildResult=None)
+
+    search_path: Optional[Path] = None
+    if body.searchItemId:
+        s_entry = entry_by_id.get(body.searchItemId)
+        if s_entry and Path(s_entry["localPath"]).is_file():
+            search_path = Path(s_entry["localPath"])
+
+    try:
+        build_out = await asyncio.to_thread(
+            pytorch_engine.build_visual_ref_bank,
+            query_id=body.queryId,
+            replace=True,
+            owl_model_id=target_owl_id,
+            ref_specs=ref_specs,
+            neg_specs=neg_specs,
+            target_classes=body.targetClasses,
+            search_image_path=search_path,
+            threshold=body.threshold,
+            min_objectness=body.minObjectness,
+            nms_iou=body.nmsIou,
+            use_sam_masks=body.useSamMasks,
+            sam_refiner_id=body.samRefinerId,
+            complexity=body.complexity,
+            previous_class_entries={},
+            preserve_drawn=True,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    _promote_query_to_prev_class_refs(job, build_out["queryId"], body.targetClasses)
+    return VitUnloadPreviousResponse(
+        ok=True,
+        hasActiveQuery=True,
+        buildResult=VisualEmbedBuildRefsResponse(**build_out),
+    )
 
 
 @router.post("/jobs/{job_id}/visual-embed/undo-redo", response_model=VisualEmbedResponse)
@@ -1434,15 +2581,6 @@ async def visual_embed_search_batch(
     else:
         target_entries = all_entries
 
-    excluded_ids = set(body.excludeItemIds or [])
-    if excluded_ids or body.skipAnnotated:
-        target_entries = [
-            e
-            for e in target_entries
-            if e["item"].id not in excluded_ids
-            and (not body.skipAnnotated or len(e["item"].detections) == 0)
-        ]
-
     target_label = (body.label or "object").strip() or "object"
     target_label_low = target_label.lower()
     use_bucket_labels = body.multiClass or (body.targetClasses is not None)
@@ -1458,7 +2596,27 @@ async def visual_embed_search_batch(
         else {target_label_low}
     )
 
+    excluded_ids = set(body.excludeItemIds or [])
+    if excluded_ids or body.skipAnnotated:
+        def _has_target_annotations(item_rec: AutoItemRecord) -> bool:
+            if not item_rec.detections:
+                return False
+            if not active_cls_lows:
+                return True
+            return any(
+                d.label.strip().lower() in active_cls_lows
+                for d in item_rec.detections
+            )
+
+        target_entries = [
+            e
+            for e in target_entries
+            if e["item"].id not in excluded_ids
+            and (not body.skipAnnotated or not _has_target_annotations(e["item"]))
+        ]
+
     async def _ndjson_stream() -> AsyncGenerator[str, None]:
+        _promote_query_to_prev_class_refs(job, body.queryId, body.targetClasses)
         total = len(target_entries)
         total_added = 0
         items_with_matches = 0
@@ -1500,6 +2658,7 @@ async def visual_embed_search_batch(
                 use_sam_masks=body.useSamMasks,
                 sam_refiner_id=body.samRefinerId,
                 complexity=body.complexity,
+                cache_features=False,
             )
             matches: List[AutoDetection] = list(res.get("detections") or [])
 
@@ -1507,17 +2666,11 @@ async def visual_embed_search_batch(
                 if body.mergeMode == "replace_class":
                     staged_matches = list(matches)
                 else:
-                    staged_matches = []
-                    for cand in matches:
-                        cand_low = cand.label.strip().lower()
-                        is_dup = any(
-                            ex.label.strip().lower() == cand_low
-                            and pytorch_engine._box_iou_1000(cand.bbox_2d, ex.bbox_2d)
-                            >= body.dedupeIou
-                            for ex in item.detections
-                        )
-                        if not is_dup:
-                            staged_matches.append(cand)
+                    staged_matches = _filter_non_duplicate_detections(
+                        item.detections,
+                        matches,
+                        iou_threshold=body.dedupeIou,
+                    )
                 if staged_matches:
                     items_with_matches += 1
                     total_added += len(staged_matches)
@@ -1555,19 +2708,13 @@ async def visual_embed_search_batch(
                 added_cnt = len(matches)
                 changed = added_cnt > 0 or removed_cnt > 0
             else:
-                next_dets = list(item.detections)
-                added_cnt = 0
-                for cand in matches:
-                    cand_low = cand.label.strip().lower()
-                    is_dup = any(
-                        ex.label.strip().lower() == cand_low
-                        and pytorch_engine._box_iou_1000(cand.bbox_2d, ex.bbox_2d)
-                        >= body.dedupeIou
-                        for ex in next_dets
-                    )
-                    if not is_dup:
-                        next_dets.append(cand)
-                        added_cnt += 1
+                unique_new = _filter_non_duplicate_detections(
+                    item.detections,
+                    matches,
+                    iou_threshold=body.dedupeIou,
+                )
+                next_dets = [*item.detections, *unique_new]
+                added_cnt = len(unique_new)
                 changed = added_cnt > 0
 
             latest_item = item

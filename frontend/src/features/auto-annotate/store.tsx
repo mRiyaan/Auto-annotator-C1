@@ -43,6 +43,8 @@ interface AutoAnnotateContextValue {
   setFetchScope: (val: AutoFetchScope) => void;
   annotationStatusFilter: AutoAnnotationStatusFilter;
   setAnnotationStatusFilter: (val: AutoAnnotationStatusFilter) => void;
+  pullWithAnnotations: boolean;
+  setPullWithAnnotations: (val: boolean) => void;
   sourceBatchId: string;
   setSourceBatchId: (val: string) => void;
   sourceAnnotationJobId: string;
@@ -83,6 +85,7 @@ export function AutoAnnotateProvider({
   const [fetchScope, setFetchScope] = useState<AutoFetchScope>("unannotated");
   const [annotationStatusFilter, setAnnotationStatusFilter] =
     useState<AutoAnnotationStatusFilter>("all");
+  const [pullWithAnnotations, setPullWithAnnotations] = useState<boolean>(false);
   const [sourceBatchId, setSourceBatchId] = useState("");
   const [sourceAnnotationJobId, setSourceAnnotationJobId] = useState("");
   const [assigneeEmail, setAssigneeEmail] = useState("");
@@ -126,6 +129,9 @@ export function AutoAnnotateProvider({
       if (savedConn.annotationStatusFilter) {
         setAnnotationStatusFilter(savedConn.annotationStatusFilter);
       }
+      if (typeof savedConn.pullWithAnnotations === "boolean") {
+        setPullWithAnnotations(savedConn.pullWithAnnotations);
+      }
       if (typeof savedConn.sourceBatchId === "string") {
         setSourceBatchId(savedConn.sourceBatchId);
       }
@@ -159,6 +165,7 @@ export function AutoAnnotateProvider({
       inspectInfo,
       fetchScope,
       annotationStatusFilter,
+      pullWithAnnotations,
       sourceBatchId,
       sourceAnnotationJobId,
       assigneeEmail,
@@ -176,6 +183,7 @@ export function AutoAnnotateProvider({
     inspectInfo,
     maxImages,
     projectSlug,
+    pullWithAnnotations,
     sourceAnnotationJobId,
     sourceBatchId,
     workspaceSlug,
@@ -263,6 +271,8 @@ export function AutoAnnotateProvider({
         setFetchScope,
         annotationStatusFilter,
         setAnnotationStatusFilter,
+        pullWithAnnotations,
+        setPullWithAnnotations,
         sourceBatchId,
         setSourceBatchId,
         sourceAnnotationJobId,

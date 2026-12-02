@@ -42,8 +42,8 @@ This document captures the full codebase architecture, module boundaries, state/
 │   │   ├── config.py                      # OWLv2_MODELS, PYTORCH_DETECTORS, SAM_REFINERS, AUTO_STORAGE_DIR
 │   │   ├── db.py                          # SQLite persistence for auto_annotate.db (jobs + items)
 │   │   ├── schemas.py                     # Request/response schemas for inspect, jobs, smart-select, visual-embed
-│   │   ├── roboflow_service.py            # Roboflow workspace/project discovery, batch fetch, ZIP & cloud push
-│   │   ├── pytorch_engine.py              # YOLOE-26s-seg, SAM 2.1/MobileSAM, OWLv2 Base/Large & ViT Ref Bank
+│   │   ├── roboflow_service.py            # Roboflow discovery, batch fetch, JSON/YOLO/COCO annotation import, ZIP & cloud push
+│   │   ├── pytorch_engine.py              # YOLOE-26s-seg, YOLOv8 Hand, SAM 2.1/MobileSAM, OWLv2 Base/Large & ViT Ref Bank
 │   │   ├── manager.py                     # Auto-Annotate batch job queue worker with pause/cancel/resume
 │   │   ├── router.py                      # FastAPI APIRouter mounted at /api/v1/auto-annotate
 │   │   └── weights/                       # <100 MB .pt weights tracked in Git; >=100 MB (mobileclip2_b.ts) ignored
@@ -81,7 +81,7 @@ This document captures the full codebase architecture, module boundaries, state/
             ├── VerifyLightboxModal.tsx    # Full-resolution frame inspection modal in Verify Queue
             ├── ManualAnnotatorView.tsx    # Full annotation studio, layer manager, Smart Select & ViT Ref Bank logic
             ├── ManualAnnotatorCanvas.tsx  # Interactive zoom/pan/edit/draw canvas with staged green overlay preview
-            └── FindObjectsAiPanel.tsx     # Left-rail "Find Objects with AI" panel (ViT Ref / OWL Text / YOLOE)
+            └── FindObjectsAiPanel.tsx     # Left-rail "Find Objects with AI" panel (ViT / YOLO dropdown | OWL Text | YOLOE)
 ```
 
 ---
@@ -106,22 +106,28 @@ This document captures the full codebase architecture, module boundaries, state/
 - Switching routes (`/auto-annotate` <-> `/verify` <-> `/annotate`) preserves all settings, selected batches, pinned ViT references, and target class selections during the browser session.
 - If the backend restarts (`bootId` changes) or goes offline cleanly, `AutoAnnotateProvider` calls `clearAllAutoCaches()` so stale in-memory backend `queryId`s or offline artifacts are reset.
 
-### ViT Reference Bank & Target Class Filtering
+### ViT Reference Bank, YOLOv8 Hand & Overlap-Safe Deduplication
 - Selecting specific **Target Classes** in `FindObjectsAiPanel.tsx` filters:
   1. Which frames and bounding boxes are pinned/displayed in the frontend (`activeVitRefsByItem`, `Use Frame`, `Use Annotated`).
   2. Which boxes and frames are sent to `POST /api/v1/auto-annotate/jobs/{jobId}/visual-embed/build-references` (`targetClasses`).
   3. Backend `build_visual_ref_bank()` filters `valid_boxes` **before** calling `_extract_owlv2_features_unlocked(img_path)`, completely skipping ViT feature extraction for images containing only excluded classes.
   4. Single-image `/visual-embed/search` and across-batch `/visual-embed/search-batch` evaluate only the matching class embedding buckets and scope `replace_class` merges strictly to the active classes.
+- **Persistent ViT Pool & 1-Slot Checkpoint (PR #2)**:
+  - Positive reference pools (`/visual-embed/pool`), hard-negative boxes (`/visual-embed/negatives`), and a 1-slot cross-job checkpoint (`/visual-embed/load-previous` & `/visual-embed/unload-previous`) persist in `auto_annotate.db`.
+- **YOLOv8 Hand (`best.pt`), Scoped Annotation Pull & 1-to-1 Dedupe (PR #3)**:
+  - `yolov8-hand-detect` (`yolov8_hand_best.pt`, `fixed_classes: ["hand"]`) runs in `/auto-annotate` (always from scratch) and `/annotate` via `POST /jobs/{jobId}/items/{itemId}/find-objects` and streaming NDJSON `POST /jobs/{jobId}/find-objects/batch` (with configurable `nmsIou`, default `0.55`, and optional SAM 2.1 refinement).
+  - `Pull along with annotations` (`pullWithAnnotations`) is scoped strictly to `/annotate` (`POST /jobs/fetch-only`), using Roboflow JSON, YOLO, and COCO parsers in `roboflow_service.py`.
+  - Both backend `_filter_non_duplicate_detections()` and frontend `filterNonDuplicateDetections()` use 1-to-1 greedy bipartite matching on symmetric IoU (`>= 0.50`, or `>= 0.40` with `center_dist_ratio <= 0.20` and `area_ratio >= 0.50`) without blind `IoMin` containment, preserving valid overlapping hands.
 
 ---
 
 ## 3. Model Weights Strategy
 
-- **Tracked directly in Git (`< 100 MB` each, 4 files / ~231 MiB total)**:
-  - `yoloe-26s-seg.pt`, `mobile_sam.pt`, `sam2.1_t.pt`, `sam2.1_s.pt` inside `backend/auto_annotate/weights/`.
+- **Tracked directly in Git (`< 100 MB` each, 5 files / ~252.5 MiB total)**:
+  - `yoloe-26s-seg.pt`, `yolov8_hand_best.pt`, `mobile_sam.pt`, `sam2.1_t.pt`, `sam2.1_s.pt` inside `backend/auto_annotate/weights/`.
 - **Excluded via `.gitignore` (15 total unpushed models/checkpoints)**:
   - `backend/auto_annotate/weights/mobileclip2_b.ts` (`242 MiB` — needed on NVIDIA for `YOLOE-26s-seg`).
   - `backend/adapters/qwen3_vl_4b_8bit_person_lora/` (6 MLX LoRA `.safetensors` files — Apple Silicon MLX only).
   - 6 Hugging Face Hub cached repos under `~/.cache/huggingface/hub/` (4 NVIDIA-compatible OWLv2/Florence-2 + 2 MLX-only Qwen3-VL).
   - 2 Ollama models (`qwen3-vl:8b`, `qwen3-vl:4b`).
-- See **[`docs/06-model-weights-and-transfer.md`](./docs/06-model-weights-and-transfer.md)** for the full table and Google Cloud compression/transfer commands.
+- See **[`MISSING_WEIGHTS.md`](./MISSING_WEIGHTS.md)** for exact target directories and restore instructions for `missing_nvidia_weights_bundle.zip`, and **[`docs/06-model-weights-and-transfer.md`](./docs/06-model-weights-and-transfer.md)** for GCS commands.

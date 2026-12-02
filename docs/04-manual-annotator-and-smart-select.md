@@ -7,7 +7,8 @@ The **Manual Annotator** (`/annotate`) is a keyboard-driven canvas editor with b
 ## 1. Loading or Pulling a Dataset Inside `/annotate`
 
 - **From an existing job**: Pick any Auto-Annotate or Manual job in the top job selector, or arrive directly from `/verify` ("Edit Manually").
-- **Pull directly without Auto-Annotate**: Click **Pull from Roboflow** in `/annotate` to open the same **`RoboflowSourceCard`** modal. It calls `POST /api/v1/auto-annotate/jobs/fetch-only` — downloading the requested batch cleanly into local storage as a completed manual job ready for immediate annotation without running batch VLM inference.
+- **Pull directly without Auto-Annotate**: Click **Pull from Roboflow** in `/annotate` to open the **`RoboflowSourceCard`** modal. It calls `POST /api/v1/auto-annotate/jobs/fetch-only` — downloading the requested batch cleanly into local storage as a completed manual job ready for immediate annotation without running batch VLM inference.
+  - **Pull along with annotations** *(Manual Annotator only)*: Toggle this switch **ON** to import existing Roboflow bounding boxes and polygons (via Roboflow JSON, YOLO, or COCO parsers) so you can inspect, edit, or run targeted AI passes on top of existing labels. Keep it **OFF** to start with an empty annotation layer.
 
 ---
 

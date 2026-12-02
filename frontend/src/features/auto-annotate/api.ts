@@ -12,6 +12,7 @@ import type {
   ManualSmartPrepareResponse,
   ManualSmartSelectRequest,
   ManualSmartSelectResponse,
+  ManualYoloBatchRequest,
   PushAcceptedResponse,
   PushDestination,
   RoboflowInspectResponse,
@@ -23,6 +24,14 @@ import type {
   VisualEmbedResponse,
   VisualEmbedSearchRequest,
   VisualEmbedUndoRedoRequest,
+  VitAddNegativeRequest,
+  VitLoadPreviousRequest,
+  VitNegativePoolActionResponse,
+  VitPoolEntry,
+  VitPoolStateResponse,
+  VitRemoveNegativeRequest,
+  VitUnloadPreviousRequest,
+  VitUnloadPreviousResponse,
 } from "./types";
 
 function resolveAutoUrl(baseUrl: string, maybeRelative: string): string {
@@ -115,6 +124,7 @@ export async function submitManualFetchJob(
     workspaceSlug?: string;
     fetchScope: string;
     annotationStatusFilter?: string;
+    pullWithAnnotations?: boolean;
     sourceBatchId?: string;
     sourceAnnotationJobId?: string;
     assigneeEmail?: string;
@@ -436,6 +446,129 @@ export async function visualEmbedBuildRefsApi(
   return (await res.json()) as VisualEmbedBuildRefsResponse;
 }
 
+export async function fetchVitPoolStateApi(
+  baseUrl: string,
+  jobId: string,
+  owlModelId?: string,
+  signal?: AbortSignal
+): Promise<VitPoolStateResponse> {
+  const qs = owlModelId
+    ? `?owl_model_id=${encodeURIComponent(owlModelId)}`
+    : "";
+  const res = await fetch(
+    `${baseUrl}/api/v1/auto-annotate/jobs/${encodeURIComponent(
+      jobId
+    )}/visual-embed/pool${qs}`,
+    { method: "GET", signal }
+  );
+  if (!res.ok) await throwResponseError(res);
+  return (await res.json()) as VitPoolStateResponse;
+}
+
+export async function saveVitPoolApi(
+  baseUrl: string,
+  jobId: string,
+  entries: VitPoolEntry[]
+): Promise<{ ok: boolean; totalBoxes: number }> {
+  const res = await fetch(
+    `${baseUrl}/api/v1/auto-annotate/jobs/${encodeURIComponent(
+      jobId
+    )}/visual-embed/pool`,
+    {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ entries }),
+    }
+  );
+  if (!res.ok) await throwResponseError(res);
+  return (await res.json()) as { ok: boolean; totalBoxes: number };
+}
+
+export async function loadPreviousVitRefsApi(
+  baseUrl: string,
+  jobId: string,
+  payload: VitLoadPreviousRequest,
+  signal?: AbortSignal
+): Promise<VisualEmbedBuildRefsResponse> {
+  const res = await fetch(
+    `${baseUrl}/api/v1/auto-annotate/jobs/${encodeURIComponent(
+      jobId
+    )}/visual-embed/load-previous`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      signal,
+    }
+  );
+  if (!res.ok) await throwResponseError(res);
+  return (await res.json()) as VisualEmbedBuildRefsResponse;
+}
+
+export async function unloadPreviousVitRefsApi(
+  baseUrl: string,
+  jobId: string,
+  payload: VitUnloadPreviousRequest,
+  signal?: AbortSignal
+): Promise<VitUnloadPreviousResponse> {
+  const res = await fetch(
+    `${baseUrl}/api/v1/auto-annotate/jobs/${encodeURIComponent(
+      jobId
+    )}/visual-embed/unload-previous`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      signal,
+    }
+  );
+  if (!res.ok) await throwResponseError(res);
+  return (await res.json()) as VitUnloadPreviousResponse;
+}
+
+export async function addVitNegativeApi(
+  baseUrl: string,
+  jobId: string,
+  itemId: string,
+  payload: VitAddNegativeRequest,
+  signal?: AbortSignal
+): Promise<VitNegativePoolActionResponse> {
+  const res = await fetch(
+    `${baseUrl}/api/v1/auto-annotate/jobs/${encodeURIComponent(
+      jobId
+    )}/items/${encodeURIComponent(itemId)}/visual-embed/negatives`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      signal,
+    }
+  );
+  if (!res.ok) await throwResponseError(res);
+  return (await res.json()) as VitNegativePoolActionResponse;
+}
+
+export async function removeVitNegativeApi(
+  baseUrl: string,
+  jobId: string,
+  payload: VitRemoveNegativeRequest,
+  signal?: AbortSignal
+): Promise<VitNegativePoolActionResponse> {
+  const res = await fetch(
+    `${baseUrl}/api/v1/auto-annotate/jobs/${encodeURIComponent(
+      jobId
+    )}/visual-embed/negatives/remove`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      signal,
+    }
+  );
+  if (!res.ok) await throwResponseError(res);
+  return (await res.json()) as VitNegativePoolActionResponse;
+}
+
 export async function visualEmbedUndoRedoApi(
   baseUrl: string,
   jobId: string,
@@ -457,32 +590,38 @@ export async function visualEmbedUndoRedoApi(
   return (await res.json()) as VisualEmbedResponse;
 }
 
-export async function visualEmbedSearchBatchStreamApi(
+async function _streamNdjsonBatchEndpoint(
   baseUrl: string,
-  jobId: string,
-  payload: VisualEmbedBatchSearchRequest,
+  url: string,
+  payload: unknown,
+  emptyErrorMsg: string,
   onEvent: (evt: VisualEmbedBatchEvent) => void,
   signal?: AbortSignal
 ): Promise<void> {
-  const res = await fetch(
-    `${baseUrl}/api/v1/auto-annotate/jobs/${encodeURIComponent(
-      jobId
-    )}/visual-embed/search-batch`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-      signal,
-    }
-  );
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+    signal,
+  });
   if (!res.ok) await throwResponseError(res);
   if (!res.body) {
-    throw new Error("Empty streaming response from batch visual search.");
+    throw new Error(emptyErrorMsg);
   }
 
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
+
+  const emitLine = (rawLine: string) => {
+    const line = rawLine.trim();
+    if (!line) return;
+    const parsed = JSON.parse(line) as VisualEmbedBatchEvent;
+    if (parsed.item) {
+      parsed.item = normalizeItemUrls(parsed.item, baseUrl);
+    }
+    onEvent(parsed);
+  };
 
   while (true) {
     const { done, value } = await reader.read();
@@ -490,27 +629,51 @@ export async function visualEmbedSearchBatchStreamApi(
     buffer += decoder.decode(value, { stream: true });
     let nlIdx = buffer.indexOf("\n");
     while (nlIdx !== -1) {
-      const line = buffer.slice(0, nlIdx).trim();
+      emitLine(buffer.slice(0, nlIdx));
       buffer = buffer.slice(nlIdx + 1);
-      if (line) {
-        const parsed = JSON.parse(line) as VisualEmbedBatchEvent;
-        if (parsed.item) {
-          parsed.item = normalizeItemUrls(parsed.item, baseUrl);
-        }
-        onEvent(parsed);
-      }
       nlIdx = buffer.indexOf("\n");
     }
   }
 
-  const rem = buffer.trim();
-  if (rem) {
-    const parsed = JSON.parse(rem) as VisualEmbedBatchEvent;
-    if (parsed.item) {
-      parsed.item = normalizeItemUrls(parsed.item, baseUrl);
-    }
-    onEvent(parsed);
-  }
+  emitLine(buffer);
+}
+
+export async function visualEmbedSearchBatchStreamApi(
+  baseUrl: string,
+  jobId: string,
+  payload: VisualEmbedBatchSearchRequest,
+  onEvent: (evt: VisualEmbedBatchEvent) => void,
+  signal?: AbortSignal
+): Promise<void> {
+  return _streamNdjsonBatchEndpoint(
+    baseUrl,
+    `${baseUrl}/api/v1/auto-annotate/jobs/${encodeURIComponent(
+      jobId
+    )}/visual-embed/search-batch`,
+    payload,
+    "Empty streaming response from batch visual search.",
+    onEvent,
+    signal
+  );
+}
+
+export async function findObjectsBatchStreamApi(
+  baseUrl: string,
+  jobId: string,
+  payload: ManualYoloBatchRequest,
+  onEvent: (evt: VisualEmbedBatchEvent) => void,
+  signal?: AbortSignal
+): Promise<void> {
+  return _streamNdjsonBatchEndpoint(
+    baseUrl,
+    `${baseUrl}/api/v1/auto-annotate/jobs/${encodeURIComponent(
+      jobId
+    )}/find-objects/batch`,
+    payload,
+    "Empty streaming response from batch YOLOv8 detection.",
+    onEvent,
+    signal
+  );
 }
 
 export function getDownloadAcceptedZipUrl(

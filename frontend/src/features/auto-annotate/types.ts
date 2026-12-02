@@ -96,6 +96,7 @@ export interface AutoJobRecord {
   classColors: ClassColorEntry[];
   fetchScope: AutoFetchScope;
   annotationStatusFilter?: AutoAnnotationStatusFilter;
+  pullWithAnnotations?: boolean;
   parentJobId?: string | null;
   sourceBatchId?: string | null;
   sourceAnnotationJobId?: string | null;
@@ -176,6 +177,7 @@ export interface AutoDetectorModel {
   available: boolean;
   supportsPolygon: boolean;
   supportsFewShot: boolean;
+  fixedClasses?: string[];
   note: string;
 }
 
@@ -279,8 +281,9 @@ export interface ManualSmartSelectResponse {
 export interface ManualFindObjectsRequest {
   classes: string[];
   confThreshold: number;
+  nmsIou?: number;
   outputMode: AutoOutputMode;
-  detector: "owlv2" | "yoloe";
+  detector: "owlv2" | "yoloe" | "yolov8-hand-detect";
   owlModelId?: string;
   samRefinerId: string;
 }
@@ -289,6 +292,23 @@ export interface ManualFindObjectsResponse {
   detections: AutoDetection[];
   latencySec: number;
   engineUsed: string;
+}
+
+export type ManualAiModelChoice = OwlModelId | "yolov8-hand-detect";
+
+export interface ManualYoloBatchRequest {
+  modelId?: string;
+  scope: "current_batch" | "all_batches" | "item_ids";
+  batchId?: string | null;
+  itemIds?: string[];
+  confThreshold: number;
+  nmsIou?: number;
+  useSamMasks: boolean;
+  samRefinerId: string;
+  mergeMode: VisualEmbedMergeMode;
+  dedupeIou?: number;
+  skipAnnotated?: boolean;
+  previewOnly?: boolean;
 }
 
 export type VisualEmbedScope = "same_image" | "across_batch";
@@ -415,6 +435,10 @@ export interface VisualEmbedBuildRefsRequest {
   useSamMasks: boolean;
   samRefinerId: string;
   complexity?: number;
+  includePrevious?: boolean | null;
+  preserveDrawn?: boolean;
+  savePool?: boolean;
+  saveAsPrevious?: boolean;
 }
 
 export interface VisualEmbedBuildRefsResponse {
@@ -430,6 +454,114 @@ export interface VisualEmbedBuildRefsResponse {
   topObjectness?: number | null;
   latencySec: number;
   engineUsed: string;
+  reusedCachedBoxes?: number;
+  reusedCachedImages?: number;
+  newlyEmbeddedBoxes?: number;
+  newlyEmbeddedImages?: number;
+  previousExemplarsCount?: number;
+  previousNegativesCount?: number;
+  previousClassesLoaded?: string[];
+}
+
+export interface VitNegPoolEntry {
+  id: string;
+  itemId: string;
+  seqIndex: number;
+  filename: string;
+  label: string;
+  bbox_2d: number[];
+  createdAtIso: string;
+}
+
+export interface VitAddNegativeRequest {
+  queryId?: string | null;
+  bbox: number[];
+  label: string;
+  targetClasses?: string[];
+  owlModelId?: string;
+  threshold: number;
+  minObjectness: number;
+  nmsIou?: number;
+  useSamMasks: boolean;
+  samRefinerId: string;
+  complexity?: number;
+  includePrevious?: boolean | null;
+}
+
+export interface VitRemoveNegativeRequest {
+  negId?: string | null;
+  clearAll?: boolean;
+  queryId?: string | null;
+  searchItemId?: string | null;
+  targetClasses?: string[];
+  owlModelId?: string;
+  threshold: number;
+  minObjectness: number;
+  nmsIou?: number;
+  useSamMasks: boolean;
+  samRefinerId: string;
+  complexity?: number;
+}
+
+export interface VitNegativePoolActionResponse extends VisualEmbedResponse {
+  negativeRef?: VitNegPoolEntry | null;
+  negativeRefs: VitNegPoolEntry[];
+}
+
+export interface VitPoolEntry {
+  itemId: string;
+  detectionId: string;
+  label: string;
+  bbox_2d: number[];
+}
+
+export interface VitPrevClassRefSummary {
+  classLabel: string;
+  classKey: string;
+  owlModelId: string;
+  sourceJobId: string;
+  exemplarCount: number;
+  frameCount: number;
+  negCount?: number;
+  updatedAtIso: string;
+  isSameJob: boolean;
+}
+
+export interface VitPoolStateResponse {
+  jobId: string;
+  owlModelId: string;
+  refsByItem: Record<string, string[]>;
+  totalBoxes: number;
+  negativeRefs?: VitNegPoolEntry[];
+  totalNegatives?: number;
+  previousClassRefs: VitPrevClassRefSummary[];
+  usePreviousCheckpoint?: boolean;
+  checkpointSourceJobId?: string;
+  checkpointExemplarCount?: number;
+  checkpointNegCount?: number;
+  checkpointClasses?: string[];
+}
+
+export interface VitLoadPreviousRequest {
+  queryId?: string | null;
+  owlModelId?: string;
+  targetClasses?: string[];
+  references?: VisualEmbedRefSpec[];
+  searchItemId?: string | null;
+  threshold: number;
+  minObjectness: number;
+  nmsIou?: number;
+  useSamMasks: boolean;
+  samRefinerId: string;
+  complexity?: number;
+}
+
+export type VitUnloadPreviousRequest = VitLoadPreviousRequest;
+
+export interface VitUnloadPreviousResponse {
+  ok: boolean;
+  hasActiveQuery: boolean;
+  buildResult?: VisualEmbedBuildRefsResponse | null;
 }
 
 export interface VisualEmbedBatchSearchRequest {
