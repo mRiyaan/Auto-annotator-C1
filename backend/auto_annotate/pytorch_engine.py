@@ -28,6 +28,7 @@ class PyTorchVisionEngine:
     def __init__(self) -> None:
         self._yoloe_model: Any = None
         self._yoloe_path: Optional[str] = None
+        self._yolo_custom_models: Dict[str, Any] = {}
         self._sam_models: Dict[str, Any] = {}
         self._sam_predictors: Dict[str, Any] = {}
         self._sam_predictor_devices: Dict[str, str] = {}
@@ -94,12 +95,14 @@ class PyTorchVisionEngine:
     def _unload_unlocked(self) -> None:
         changed = (
             self._yoloe_model is not None
+            or bool(self._yolo_custom_models)
             or bool(self._sam_models)
             or bool(self._sam_predictors)
             or self._owl_model is not None
         )
         self._yoloe_model = None
         self._yoloe_path = None
+        self._yolo_custom_models.clear()
         self._sam_models.clear()
         self._sam_predictors.clear()
         self._sam_predictor_devices.clear()
@@ -128,6 +131,19 @@ class PyTorchVisionEngine:
         self._yoloe_model = YOLOE(str(weight_path))
         self._yoloe_path = str(weight_path)
         return self._yoloe_model
+
+    def _get_yolo_custom(self, weight_path: Path) -> Any:
+        if not weight_path.is_file():
+            raise FileNotFoundError(f"Custom YOLO weight file missing: {weight_path}")
+        self._configure_ultralytics()
+        key = str(weight_path)
+        if key in self._yolo_custom_models:
+            return self._yolo_custom_models[key]
+        from ultralytics import YOLO
+
+        model = YOLO(key)
+        self._yolo_custom_models[key] = model
+        return model
 
     def _get_sam(self, refiner_id: str) -> Any:
         entry = aa_config.SAM_REFINERS.get(refiner_id)
@@ -350,6 +366,108 @@ class PyTorchVisionEngine:
                             if 0 <= cls_idx < len(clean_classes)
                             else str(cls_idx)
                         )
+                        conf = round(float(confs[idx]), 3)
+                        poly = None
+                        if xyn_masks is not None and idx < len(xyn_masks):
+                            poly = self._simplify_norm_polygon(xyn_masks[idx])
+
+                        detections.append(
+                            AutoDetection(
+                                id=f"{id_prefix}-{len(detections) + 1}",
+                                label=label,
+                                confidence=conf,
+                                bbox_2d=[x1, y1, x2, y2],
+                                polygon=poly if output_mode in ("polygon", "both") else None,
+                            )
+                        )
+
+            return detections, {"latency_s": latency_s, "device": device}
+
+    def predict_yolo_custom(
+        self,
+        *,
+        model_id: str,
+        image_path: Path,
+        class_names: Optional[List[str]] = None,
+        output_mode: str = "bbox",
+        conf_threshold: float = 0.25,
+        iou_threshold: float = 0.55,
+        id_prefix: str = "det",
+    ) -> Tuple[List[AutoDetection], Dict[str, Any]]:
+        """Run inference using a closed-set fine-tuned Ultralytics YOLO checkpoint."""
+        entry = aa_config.PYTORCH_DETECTORS[model_id]
+        weight_path = Path(entry["weight_path"])
+        class_case_map = {
+            c.strip().lower(): c.strip()
+            for c in (class_names or [])
+            if isinstance(c, str) and c.strip()
+        }
+        fixed_classes = [
+            str(c).strip() for c in (entry.get("fixed_classes") or []) if str(c).strip()
+        ]
+
+        mlx_engine.unload()
+
+        with _PT_LOCK:
+            model = self._get_yolo_custom(weight_path)
+            t0 = time.perf_counter()
+
+            device = self._preferred_device()
+            try:
+                results = model.predict(
+                    source=str(image_path),
+                    conf=conf_threshold,
+                    iou=iou_threshold,
+                    verbose=False,
+                    device=device,
+                )
+            except Exception:
+                device = "cpu"
+                results = model.predict(
+                    source=str(image_path),
+                    conf=conf_threshold,
+                    iou=iou_threshold,
+                    verbose=False,
+                    device="cpu",
+                )
+
+            latency_s = round(time.perf_counter() - t0, 3)
+            detections: List[AutoDetection] = []
+            if results:
+                res = results[0]
+                boxes = res.boxes
+                masks = res.masks
+                names_src = getattr(res, "names", None) or getattr(model, "names", None)
+                if boxes is not None and len(boxes) > 0:
+                    xyxyn = boxes.xyxyn.cpu().numpy()
+                    confs = boxes.conf.cpu().numpy()
+                    clss = boxes.cls.cpu().numpy()
+                    xyn_masks = (
+                        masks.xyn
+                        if (masks is not None and output_mode in ("polygon", "both"))
+                        else None
+                    )
+                    for idx in range(len(xyxyn)):
+                        x1, y1, x2, y2 = [
+                            int(min(max(round(v * 1000.0), 0), 1000))
+                            for v in xyxyn[idx].tolist()
+                        ]
+                        if (x2 - x1) < 2 or (y2 - y1) < 2:
+                            continue
+                        cls_idx = int(clss[idx])
+                        raw_label: Optional[str] = None
+                        if isinstance(names_src, dict):
+                            raw_label = names_src.get(cls_idx)
+                        elif isinstance(names_src, (list, tuple)) and 0 <= cls_idx < len(names_src):
+                            raw_label = str(names_src[cls_idx])
+                        if not raw_label:
+                            raw_label = (
+                                fixed_classes[cls_idx]
+                                if 0 <= cls_idx < len(fixed_classes)
+                                else (fixed_classes[0] if fixed_classes else str(cls_idx))
+                            )
+                        raw_label = str(raw_label).strip() or "hand"
+                        label = class_case_map.get(raw_label.lower(), raw_label)
                         conf = round(float(confs[idx]), 3)
                         poly = None
                         if xyn_masks is not None and idx < len(xyn_masks):

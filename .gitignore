@@ -35,6 +35,7 @@ backend/auto_annotate/weights/*
 !backend/auto_annotate/weights/sam2.1_s.pt
 !backend/auto_annotate/weights/sam2.1_t.pt
 !backend/auto_annotate/weights/yoloe-26s-seg.pt
+!backend/auto_annotate/weights/yolov8_hand_best.pt
 
 # Raw datasets, ground truth, and runtime outputs
 pallet_pipeline/source_dataset/
