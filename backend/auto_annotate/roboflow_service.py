@@ -577,6 +577,405 @@ def _entry_annotation_count(entry: Dict[str, Any]) -> Optional[int]:
     return None
 
 
+def _clamp_1000(val: float) -> int:
+    return int(min(max(round(float(val)), 0), 1000))
+
+
+def _coords_are_normalized(
+    vals: Sequence[float],
+    ref_w: float,
+    ref_h: float,
+    is_normalized: Optional[bool] = None,
+) -> bool:
+    if is_normalized is True:
+        return True
+    if is_normalized is False:
+        return False
+    if not vals:
+        return False
+    return (
+        ref_w > 20.0
+        and ref_h > 20.0
+        and all(0.0 <= v <= 1.0 for v in vals)
+        and any(0.0 < v < 1.0 and v != int(v) for v in vals)
+    )
+
+
+def _extract_polygon_points(
+    raw_pts: Any,
+    ref_w: float,
+    ref_h: float,
+    is_normalized: Optional[bool] = None,
+) -> Optional[List[List[int]]]:
+    if not isinstance(raw_pts, list) or not raw_pts:
+        return None
+    if (
+        len(raw_pts) == 1
+        and isinstance(raw_pts[0], list)
+        and raw_pts[0]
+        and isinstance(raw_pts[0][0], (list, tuple, dict))
+    ):
+        raw_pts = raw_pts[0]
+
+    pairs: List[Tuple[float, float]] = []
+    if all(isinstance(v, (int, float)) for v in raw_pts):
+        if len(raw_pts) < 6:
+            return None
+        for i in range(0, len(raw_pts) - 1, 2):
+            pairs.append((float(raw_pts[i]), float(raw_pts[i + 1])))
+    else:
+        for pt in raw_pts:
+            if isinstance(pt, dict):
+                px, py = pt.get("x"), pt.get("y")
+                if isinstance(px, (int, float)) and isinstance(py, (int, float)):
+                    pairs.append((float(px), float(py)))
+            elif isinstance(pt, (list, tuple)) and len(pt) >= 2:
+                if isinstance(pt[0], (int, float)) and isinstance(pt[1], (int, float)):
+                    pairs.append((float(pt[0]), float(pt[1])))
+
+    if len(pairs) < 3:
+        return None
+
+    flat_vals = [c for pair in pairs for c in pair]
+    use_norm = _coords_are_normalized(flat_vals, ref_w, ref_h, is_normalized)
+    safe_w = max(float(ref_w), 1.0)
+    safe_h = max(float(ref_h), 1.0)
+    out: List[List[int]] = []
+    for px, py in pairs:
+        if use_norm:
+            out.append([_clamp_1000(px * 1000.0), _clamp_1000(py * 1000.0)])
+        else:
+            out.append(
+                [
+                    _clamp_1000((px / safe_w) * 1000.0),
+                    _clamp_1000((py / safe_h) * 1000.0),
+                ]
+            )
+    return out if len(out) >= 3 else None
+
+
+def _parse_roboflow_box_item(
+    box: Dict[str, Any],
+    ref_w: float,
+    ref_h: float,
+    det_id: str,
+) -> Optional[AutoDetection]:
+    if not isinstance(box, dict):
+        return None
+    label = (
+        str(
+            box.get("label")
+            or box.get("class")
+            or box.get("name")
+            or box.get("class_name")
+            or "object"
+        ).strip()
+        or "object"
+    )
+    raw_conf = box.get("confidence", 1.0)
+    try:
+        conf = round(min(max(float(1.0 if raw_conf is None else raw_conf), 0.0), 1.0), 4)
+    except (TypeError, ValueError):
+        conf = 1.0
+
+    is_norm = box.get("normalized") if isinstance(box.get("normalized"), bool) else None
+    poly = _extract_polygon_points(
+        box.get("points") or box.get("polygon"),
+        ref_w,
+        ref_h,
+        is_normalized=is_norm,
+    )
+
+    safe_w = max(float(ref_w), 1.0)
+    safe_h = max(float(ref_h), 1.0)
+    bbox_2d: Optional[List[int]] = None
+
+    corner_sets = (
+        ("xmin", "ymin", "xmax", "ymax"),
+        ("x1", "y1", "x2", "y2"),
+        ("left", "top", "right", "bottom"),
+    )
+    for k_x1, k_y1, k_x2, k_y2 in corner_sets:
+        vx1, vy1, vx2, vy2 = box.get(k_x1), box.get(k_y1), box.get(k_x2), box.get(k_y2)
+        if all(isinstance(v, (int, float)) for v in (vx1, vy1, vx2, vy2)):
+            vals = [float(vx1), float(vy1), float(vx2), float(vy2)]
+            use_norm = _coords_are_normalized(vals, safe_w, safe_h, is_norm)
+            if use_norm:
+                nx1, ny1, nx2, ny2 = [_clamp_1000(v * 1000.0) for v in vals]
+            else:
+                nx1 = _clamp_1000((vals[0] / safe_w) * 1000.0)
+                ny1 = _clamp_1000((vals[1] / safe_h) * 1000.0)
+                nx2 = _clamp_1000((vals[2] / safe_w) * 1000.0)
+                ny2 = _clamp_1000((vals[3] / safe_h) * 1000.0)
+            bbox_2d = [min(nx1, nx2), min(ny1, ny2), max(nx1, nx2), max(ny1, ny2)]
+            break
+
+    if bbox_2d is None and poly is not None and len(poly) >= 3:
+        xs = [p[0] for p in poly]
+        ys = [p[1] for p in poly]
+        bbox_2d = [min(xs), min(ys), max(xs), max(ys)]
+
+    if bbox_2d is None:
+        bx = box.get("x")
+        by = box.get("y")
+        bw = box.get("width") if box.get("width") is not None else box.get("w")
+        bh = box.get("height") if box.get("height") is not None else box.get("h")
+        if all(isinstance(v, (int, float)) for v in (bx, by, bw, bh)):
+            cx, cy, fw, fh = float(bx), float(by), float(bw), float(bh)
+            vals = [cx, cy, fw, fh]
+            use_norm = _coords_are_normalized(vals, safe_w, safe_h, is_norm)
+            if use_norm:
+                nx1 = _clamp_1000((cx - fw / 2.0) * 1000.0)
+                ny1 = _clamp_1000((cy - fh / 2.0) * 1000.0)
+                nx2 = _clamp_1000((cx + fw / 2.0) * 1000.0)
+                ny2 = _clamp_1000((cy + fh / 2.0) * 1000.0)
+            else:
+                nx1 = _clamp_1000(((cx - fw / 2.0) / safe_w) * 1000.0)
+                ny1 = _clamp_1000(((cy - fh / 2.0) / safe_h) * 1000.0)
+                nx2 = _clamp_1000(((cx + fw / 2.0) / safe_w) * 1000.0)
+                ny2 = _clamp_1000(((cy + fh / 2.0) / safe_h) * 1000.0)
+            bbox_2d = [min(nx1, nx2), min(ny1, ny2), max(nx1, nx2), max(ny1, ny2)]
+
+    if bbox_2d is None or bbox_2d[2] <= bbox_2d[0] or bbox_2d[3] <= bbox_2d[1]:
+        return None
+
+    return AutoDetection(
+        id=det_id,
+        label=label,
+        confidence=conf,
+        bbox_2d=bbox_2d,
+        polygon=poly,
+    )
+
+
+def _extract_annotation_containers(
+    raw_ann: Any, fallback_w: int, fallback_h: int
+) -> List[Tuple[List[Dict[str, Any]], float, float]]:
+    if isinstance(raw_ann, list):
+        boxes = [b for b in raw_ann if isinstance(b, dict)]
+        return [(boxes, float(fallback_w or 1), float(fallback_h or 1))] if boxes else []
+    if not isinstance(raw_ann, dict):
+        return []
+
+    rw = float(raw_ann.get("width") or fallback_w or 1)
+    rh = float(raw_ann.get("height") or fallback_h or 1)
+    direct: List[Dict[str, Any]] = []
+    for key in ("boxes", "polygons", "annotations"):
+        val = raw_ann.get(key)
+        if isinstance(val, list):
+            direct.extend(b for b in val if isinstance(b, dict))
+    if direct:
+        return [(direct, rw, rh)]
+
+    groups: List[Tuple[List[Dict[str, Any]], float, float]] = []
+    for val in raw_ann.values():
+        if not isinstance(val, dict):
+            continue
+        gw = float(val.get("width") or rw or 1)
+        gh = float(val.get("height") or rh or 1)
+        g_boxes: List[Dict[str, Any]] = []
+        for subk in ("boxes", "polygons", "annotations"):
+            subv = val.get(subk)
+            if isinstance(subv, list):
+                g_boxes.extend(b for b in subv if isinstance(b, dict))
+        if g_boxes:
+            groups.append((g_boxes, gw, gh))
+    return groups
+
+
+def _parse_roboflow_json_annotations(
+    *,
+    item: Dict[str, Any],
+    info: Optional[Dict[str, Any]],
+    img_w: int,
+    img_h: int,
+    id_prefix: str,
+) -> List[AutoDetection]:
+    candidates: List[Any] = []
+    if isinstance(info, dict) and info.get("annotation") is not None:
+        candidates.append(info.get("annotation"))
+    if item.get("annotations") is not None:
+        candidates.append(item.get("annotations"))
+
+    for raw_ann in candidates:
+        containers = _extract_annotation_containers(raw_ann, img_w, img_h)
+        if not containers:
+            continue
+        dets: List[AutoDetection] = []
+        for boxes, rw, rh in containers:
+            for box in boxes:
+                parsed = _parse_roboflow_box_item(
+                    box, rw, rh, det_id=f"{id_prefix}-{len(dets) + 1}"
+                )
+                if parsed is not None:
+                    dets.append(parsed)
+        if dets:
+            return dets
+    return []
+
+
+def _fetch_image_annotation_fallback(
+    *,
+    api_key: str,
+    ws_slug: str,
+    proj_slug: str,
+    rf_id: str,
+) -> Optional[Dict[str, Any]]:
+    try:
+        url = f"https://api.roboflow.com/{ws_slug}/{proj_slug}/images/{rf_id}"
+        resp = requests.get(
+            url,
+            params={"api_key": api_key.strip(), "include": "annotation"},
+            timeout=30,
+        )
+        if not resp.ok:
+            return None
+        data = resp.json()
+        if isinstance(data, dict) and isinstance(data.get("image"), dict):
+            return data["image"]
+    except Exception as exc:
+        print(f"[roboflow] include=annotation fallback failed for {rf_id}: {exc}", flush=True)
+    return None
+
+
+def _parse_yolo_label_file(
+    lbl_file: Path,
+    id_to_name: Dict[int, str],
+    id_prefix: str,
+) -> List[AutoDetection]:
+    dets: List[AutoDetection] = []
+    if not lbl_file.is_file():
+        return dets
+    for ln in lbl_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+        parts = ln.strip().split()
+        if len(parts) < 5:
+            continue
+        try:
+            cls_id = int(float(parts[0]))
+            coords = [float(p) for p in parts[1:]]
+        except ValueError:
+            continue
+        label = str(id_to_name.get(cls_id, str(cls_id))).strip() or "object"
+        if len(coords) == 4:
+            cx, cy, bw, bh = coords
+            nx1 = _clamp_1000((cx - bw / 2.0) * 1000.0)
+            ny1 = _clamp_1000((cy - bh / 2.0) * 1000.0)
+            nx2 = _clamp_1000((cx + bw / 2.0) * 1000.0)
+            ny2 = _clamp_1000((cy + bh / 2.0) * 1000.0)
+            if nx2 <= nx1 or ny2 <= ny1:
+                continue
+            dets.append(
+                AutoDetection(
+                    id=f"{id_prefix}-{len(dets) + 1}",
+                    label=label,
+                    confidence=1.0,
+                    bbox_2d=[nx1, ny1, nx2, ny2],
+                    polygon=None,
+                )
+            )
+        elif len(coords) >= 6:
+            poly = [
+                [
+                    _clamp_1000(coords[i] * 1000.0),
+                    _clamp_1000(coords[i + 1] * 1000.0),
+                ]
+                for i in range(0, len(coords) - 1, 2)
+            ]
+            if len(poly) < 3:
+                continue
+            xs = [p[0] for p in poly]
+            ys = [p[1] for p in poly]
+            nx1, ny1, nx2, ny2 = min(xs), min(ys), max(xs), max(ys)
+            if nx2 <= nx1 or ny2 <= ny1:
+                continue
+            dets.append(
+                AutoDetection(
+                    id=f"{id_prefix}-{len(dets) + 1}",
+                    label=label,
+                    confidence=1.0,
+                    bbox_2d=[nx1, ny1, nx2, ny2],
+                    polygon=poly,
+                )
+            )
+    return dets
+
+
+def _parse_coco_annotations_for_image(
+    anns: Sequence[Dict[str, Any]],
+    cat_id_to_name: Dict[Any, str],
+    img_w: float,
+    img_h: float,
+    id_prefix: str,
+) -> List[AutoDetection]:
+    dets: List[AutoDetection] = []
+    safe_w = max(float(img_w), 1.0)
+    safe_h = max(float(img_h), 1.0)
+    for ann in anns:
+        if not isinstance(ann, dict):
+            continue
+        label = str(cat_id_to_name.get(ann.get("category_id"), "object")).strip() or "object"
+        poly: Optional[List[List[int]]] = None
+        seg = ann.get("segmentation")
+        if isinstance(seg, list) and seg:
+            rings = [
+                r
+                for r in seg
+                if isinstance(r, list) and len(r) >= 6 and all(isinstance(v, (int, float)) for v in r)
+            ]
+            if rings:
+                best_ring = max(rings, key=len)
+                pts = [
+                    [
+                        _clamp_1000((float(best_ring[i]) / safe_w) * 1000.0),
+                        _clamp_1000((float(best_ring[i + 1]) / safe_h) * 1000.0),
+                    ]
+                    for i in range(0, len(best_ring) - 1, 2)
+                ]
+                if len(pts) >= 3:
+                    poly = pts
+
+        bbox_2d: Optional[List[int]] = None
+        raw_bbox = ann.get("bbox")
+        if (
+            isinstance(raw_bbox, (list, tuple))
+            and len(raw_bbox) == 4
+            and all(isinstance(v, (int, float)) for v in raw_bbox)
+        ):
+            bx, by, bw, bh = [float(v) for v in raw_bbox]
+            nx1 = _clamp_1000((bx / safe_w) * 1000.0)
+            ny1 = _clamp_1000((by / safe_h) * 1000.0)
+            nx2 = _clamp_1000(((bx + bw) / safe_w) * 1000.0)
+            ny2 = _clamp_1000(((by + bh) / safe_h) * 1000.0)
+            if nx2 > nx1 and ny2 > ny1:
+                bbox_2d = [nx1, ny1, nx2, ny2]
+        elif poly is not None:
+            xs = [p[0] for p in poly]
+            ys = [p[1] for p in poly]
+            nx1, ny1, nx2, ny2 = min(xs), min(ys), max(xs), max(ys)
+            if nx2 > nx1 and ny2 > ny1:
+                bbox_2d = [nx1, ny1, nx2, ny2]
+
+        if bbox_2d is None:
+            continue
+
+        raw_score = ann.get("score", 1.0)
+        try:
+            conf = round(min(max(float(1.0 if raw_score is None else raw_score), 0.0), 1.0), 4)
+        except (TypeError, ValueError):
+            conf = 1.0
+
+        dets.append(
+            AutoDetection(
+                id=f"{id_prefix}-{len(dets) + 1}",
+                label=label,
+                confidence=conf,
+                bbox_2d=bbox_2d,
+                polygon=poly,
+            )
+        )
+    return dets
+
+
 def _merge_entry_metadata(
     existing: Dict[str, Any], incoming: Dict[str, Any]
 ) -> Dict[str, Any]:
@@ -1029,6 +1428,7 @@ def _fetch_items_from_version_export(
     annotation_status_filter: str,
     max_images: int,
     batch_size: int,
+    pull_annotations: bool = False,
     progress_cb: Optional[Callable[[int, int, str], None]] = None,
 ) -> Optional[Dict[str, Any]]:
     """Tier 4 fallback: download the latest generated Dataset Version ZIP when /search is blocked."""
@@ -1066,7 +1466,34 @@ def _fetch_items_from_version_export(
                 print(f"[roboflow] version.download('coco') failed: {c_exc}", flush=True)
                 return None
 
-        discovered: List[Tuple[Path, str, int]] = []
+        yolo_id_to_name: Dict[int, str] = {
+            idx: str(c) for idx, c in enumerate(classes)
+        }
+        if export_fmt == "yolov8":
+            data_yaml = tmp_path / "data.yaml"
+            if data_yaml.is_file():
+                try:
+                    loaded_yaml = yaml.safe_load(
+                        data_yaml.read_text(encoding="utf-8", errors="ignore")
+                    )
+                    if isinstance(loaded_yaml, dict):
+                        raw_names = loaded_yaml.get("names")
+                        if isinstance(raw_names, list):
+                            for idx, nm in enumerate(raw_names):
+                                if str(nm).strip():
+                                    yolo_id_to_name[idx] = str(nm).strip()
+                        elif isinstance(raw_names, dict):
+                            for k, v in raw_names.items():
+                                try:
+                                    idx = int(k)
+                                except (TypeError, ValueError):
+                                    continue
+                                if str(v).strip():
+                                    yolo_id_to_name[idx] = str(v).strip()
+                except Exception:
+                    pass
+
+        discovered: List[Tuple[Path, str, int, Any]] = []
         if export_fmt == "yolov8":
             for split_name in ("train", "valid", "test"):
                 img_dir = tmp_path / split_name / "images"
@@ -1084,36 +1511,54 @@ def _fetch_items_from_version_export(
                             for ln in lbl_file.read_text(encoding="utf-8", errors="ignore").splitlines()
                             if ln.strip()
                         )
-                    discovered.append((img_file, split_name, ann_count))
+                    discovered.append((img_file, split_name, ann_count, lbl_file))
         else:
             for split_name in ("train", "valid", "test"):
                 split_dir = tmp_path / split_name
                 if not split_dir.is_dir():
                     continue
-                ann_by_fname: Dict[str, int] = {}
+                raw_anns_by_fname: Dict[str, List[Dict[str, Any]]] = {}
+                img_dims_by_fname: Dict[str, Tuple[float, float]] = {}
+                cat_id_to_name: Dict[Any, str] = {}
                 coco_json = split_dir / "_annotations.coco.json"
                 if coco_json.is_file():
                     try:
                         coco_data = json.loads(coco_json.read_text(encoding="utf-8"))
-                        id_to_fname = {
-                            im.get("id"): str(im.get("file_name") or "")
-                            for im in (coco_data.get("images") or [])
-                            if isinstance(im, dict)
-                        }
+                        for cat in (coco_data.get("categories") or []):
+                            if isinstance(cat, dict) and cat.get("id") is not None:
+                                cat_id_to_name[cat.get("id")] = (
+                                    str(cat.get("name") or "object").strip() or "object"
+                                )
+                        id_to_fname: Dict[Any, str] = {}
+                        for im in (coco_data.get("images") or []):
+                            if not isinstance(im, dict):
+                                continue
+                            fn = str(im.get("file_name") or "")
+                            id_to_fname[im.get("id")] = fn
+                            iw = im.get("width")
+                            ih = im.get("height")
+                            if fn and isinstance(iw, (int, float)) and isinstance(ih, (int, float)):
+                                img_dims_by_fname[fn] = (float(iw), float(ih))
                         for ann in (coco_data.get("annotations") or []):
                             if isinstance(ann, dict):
                                 fn = id_to_fname.get(ann.get("image_id"), "")
                                 if fn:
-                                    ann_by_fname[fn] = ann_by_fname.get(fn, 0) + 1
+                                    raw_anns_by_fname.setdefault(fn, []).append(ann)
                     except Exception:
                         pass
                 for img_file in sorted(split_dir.iterdir()):
                     if not img_file.is_file() or img_file.suffix.lower() not in img_exts:
                         continue
-                    discovered.append((img_file, split_name, ann_by_fname.get(img_file.name, 0)))
+                    file_anns = raw_anns_by_fname.get(img_file.name, [])
+                    coco_meta = (
+                        file_anns,
+                        cat_id_to_name,
+                        img_dims_by_fname.get(img_file.name),
+                    )
+                    discovered.append((img_file, split_name, len(file_anns), coco_meta))
 
-        filtered: List[Tuple[Path, str, int]] = []
-        for img_file, split_name, ann_count in discovered:
+        filtered: List[Tuple[Path, str, int, Any]] = []
+        for img_file, split_name, ann_count, ann_payload in discovered:
             if fetch_scope == "unannotated" and ann_count > 0:
                 continue
             if fetch_scope == "annotated" and ann_count <= 0:
@@ -1123,7 +1568,7 @@ def _fetch_items_from_version_export(
                     continue
                 if annotation_status_filter == "unannotated" and ann_count > 0:
                     continue
-            filtered.append((img_file, split_name, ann_count))
+            filtered.append((img_file, split_name, ann_count, ann_payload))
 
         if max_images > 0:
             filtered = filtered[:max_images]
@@ -1137,7 +1582,7 @@ def _fetch_items_from_version_export(
         taken_names: set[str] = set()
         items_out: List[Dict[str, Any]] = []
 
-        for idx, (src_img, split_name, ann_count) in enumerate(filtered):
+        for idx, (src_img, split_name, ann_count, ann_payload) in enumerate(filtered):
             seq_num = idx + 1
             batch_num = (idx // safe_batch_size) + 1
             batch_id = f"batch-{batch_num:02d}"
@@ -1151,6 +1596,25 @@ def _fetch_items_from_version_export(
 
             with Image.open(dest_path) as im:
                 w, h = im.size
+
+            detections_dicts: List[Dict[str, Any]] = []
+            eff_ann_count = ann_count
+            if pull_annotations:
+                det_prefix = f"{job_id}-item-{seq_num:04d}-rf"
+                pulled_dets: List[AutoDetection] = []
+                if export_fmt == "yolov8" and isinstance(ann_payload, Path):
+                    pulled_dets = _parse_yolo_label_file(
+                        ann_payload, yolo_id_to_name, id_prefix=det_prefix
+                    )
+                elif export_fmt == "coco" and isinstance(ann_payload, tuple):
+                    coco_anns, cat_map, coco_dims = ann_payload
+                    if coco_anns:
+                        cw, ch = coco_dims or (float(w), float(h))
+                        pulled_dets = _parse_coco_annotations_for_image(
+                            coco_anns, cat_map, cw, ch, id_prefix=det_prefix
+                        )
+                detections_dicts = [d.model_dump() for d in pulled_dets]
+                eff_ann_count = max(eff_ann_count, len(pulled_dets))
 
             items_out.append(
                 {
@@ -1167,9 +1631,9 @@ def _fetch_items_from_version_export(
                     "height": h,
                     "split": split_name,
                     "sourceBatchId": None,
-                    "existingAnnotationsCount": ann_count,
+                    "existingAnnotationsCount": eff_ann_count,
                     "inferenceStatus": "pending",
-                    "detections": [],
+                    "detections": detections_dicts,
                     "latencySec": 0.0,
                     "reviewStatus": "pending",
                     "rejectReason": None,
@@ -1205,6 +1669,7 @@ def fetch_project_images(
     assignee_email: Optional[str] = None,
     max_images: int,
     batch_size: int = aa_config.DEFAULT_BATCH_SIZE,
+    pull_annotations: bool = False,
     progress_cb: Optional[Callable[[int, int, str], None]] = None,
 ) -> Dict[str, Any]:
     """Fetch images from Roboflow read-only, save natively on disk, and chunk into batches of `batch_size`."""
@@ -1316,6 +1781,7 @@ def fetch_project_images(
                         annotation_status_filter=annotation_status_filter,
                         max_images=max_images,
                         batch_size=batch_size,
+                        pull_annotations=pull_annotations,
                         progress_cb=progress_cb,
                     )
                     if exported and exported.get("items"):
@@ -1368,6 +1834,15 @@ def fetch_project_images(
                 url = (info.get("urls") or {}).get("original") or info.get("url")
             if not raw_name and info.get("name"):
                 raw_name = info.get("name")
+        elif pull_annotations and info is None:
+            try:
+                info = project.image(rf_id)
+            except Exception as exc:
+                print(
+                    f"[roboflow] project.image({rf_id}) annotation lookup failed: {exc}",
+                    flush=True,
+                )
+                info = None
         if not url:
             raise RuntimeError(f"Roboflow image {rf_id} has no downloadable URL.")
 
@@ -1389,9 +1864,40 @@ def fetch_project_images(
         raw_split = str(split_source).strip().lower()
         split = raw_split if raw_split in ("train", "valid", "test") else "train"
 
-        ann_src = item.get("annotations")
-        if ann_src is None and info is not None:
-            ann_src = (info.get("annotation") or {}).get("boxes") or []
+        cnt_item = _entry_annotation_count(item)
+        cnt_info = (
+            _entry_annotation_count({"_cached_info": info})
+            if isinstance(info, dict)
+            else None
+        )
+        existing_count = max(cnt_item or 0, cnt_info or 0)
+
+        pulled_dets: List[AutoDetection] = []
+        if pull_annotations:
+            det_prefix = f"{job_id}-item-{seq_num:04d}-rf"
+            pulled_dets = _parse_roboflow_json_annotations(
+                item=item,
+                info=info,
+                img_w=w,
+                img_h=h,
+                id_prefix=det_prefix,
+            )
+            if not pulled_dets and existing_count > 0:
+                fb_info = _fetch_image_annotation_fallback(
+                    api_key=api_key,
+                    ws_slug=ws_slug,
+                    proj_slug=canonical_slug,
+                    rf_id=rf_id,
+                )
+                if fb_info:
+                    pulled_dets = _parse_roboflow_json_annotations(
+                        item=item,
+                        info=fb_info,
+                        img_w=w,
+                        img_h=h,
+                        id_prefix=det_prefix,
+                    )
+            existing_count = max(existing_count, len(pulled_dets))
 
         prepared[idx] = {
             "id": f"{job_id}-item-{seq_num:04d}",
@@ -1411,9 +1917,9 @@ def fetch_project_images(
                 if fetch_scope == "annotation_job"
                 else (source_batch_id if fetch_scope == "batch" else None)
             ),
-            "existingAnnotationsCount": len(ann_src or []),
+            "existingAnnotationsCount": existing_count,
             "inferenceStatus": "pending",
-            "detections": [],
+            "detections": [d.model_dump() for d in pulled_dets] if pull_annotations else [],
             "latencySec": 0.0,
             "reviewStatus": "pending",
             "rejectReason": None,

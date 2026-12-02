@@ -28,13 +28,20 @@ import {
 import { useWorkbench } from "@/lib/workbench-store";
 import {
   AutoAnnotateApiError,
+  addVitNegativeApi,
   fetchAutoJobDetail,
+  fetchVitPoolStateApi,
+  findObjectsBatchStreamApi,
   findObjectsItemApi,
+  loadPreviousVitRefsApi,
   patchAutoItemReview,
   prepareSmartSelectItemApi,
+  removeVitNegativeApi,
+  saveVitPoolApi,
   smartSelectItemApi,
   streamAutoJobProgress,
   submitManualFetchJob,
+  unloadPreviousVitRefsApi,
   visualEmbedAddApi,
   visualEmbedBuildRefsApi,
   visualEmbedResetApi,
@@ -65,6 +72,7 @@ import type {
   AutoReviewStatus,
   ClassColorEntry,
   FindAiMode,
+  ManualAiModelChoice,
   ManualTool,
   OwlModelId,
   OwlModelOption,
@@ -72,11 +80,15 @@ import type {
   SmartSelectPoint,
   TargetClassOption,
   VisualDrawMode,
+  VisualEmbedBatchEvent,
   VisualEmbedBatchTarget,
   VisualEmbedClassSummary,
   VisualEmbedExemplarBox,
   VisualEmbedMergeMode,
   VisualEmbedScope,
+  VitNegPoolEntry,
+  VitPoolEntry,
+  VitPrevClassRefSummary,
 } from "./types";
 
 const DEFAULT_OWL_MODELS: OwlModelOption[] = [
@@ -136,6 +148,80 @@ function boxIou1000(a: number[], b: number[]): number {
   return inter / Math.max(1e-6, areaA + areaB - inter);
 }
 
+/**
+ * 1-to-1 greedy matcher that suppresses duplicate same-class detections
+ * while preserving legitimately overlapping second hands (no blind IoMin).
+ */
+function filterNonDuplicateDetections(
+  existing: AutoDetection[],
+  candidates: AutoDetection[],
+  iouThreshold = 0.5
+): AutoDetection[] {
+  if (candidates.length === 0) return [];
+  if (existing.length === 0) return candidates;
+
+  const moderateIou = Math.min(0.4, iouThreshold);
+  const scoredPairs: {
+    iou: number;
+    negCenterDistRatio: number;
+    exIdx: number;
+    candIdx: number;
+  }[] = [];
+
+  for (let exIdx = 0; exIdx < existing.length; exIdx += 1) {
+    const ex = existing[exIdx];
+    const exLow = ex.label.trim().toLowerCase();
+    const a = ex.bbox_2d;
+    if (a.length !== 4) continue;
+    const cxA = (a[0] + a[2]) / 2;
+    const cyA = (a[1] + a[3]) / 2;
+    const diagA = Math.max(1, Math.hypot(a[2] - a[0], a[3] - a[1]));
+    const areaA = Math.max(1, (a[2] - a[0]) * (a[3] - a[1]));
+
+    for (let candIdx = 0; candIdx < candidates.length; candIdx += 1) {
+      const cand = candidates[candIdx];
+      if (cand.label.trim().toLowerCase() !== exLow) continue;
+      const b = cand.bbox_2d;
+      if (b.length !== 4) continue;
+      const iou = boxIou1000(b, a);
+      if (iou <= 0) continue;
+
+      const cxB = (b[0] + b[2]) / 2;
+      const cyB = (b[1] + b[3]) / 2;
+      const diagB = Math.max(1, Math.hypot(b[2] - b[0], b[3] - b[1]));
+      const areaB = Math.max(1, (b[2] - b[0]) * (b[3] - b[1]));
+      const centerDistRatio =
+        Math.hypot(cxA - cxB, cyA - cyB) / Math.max(diagA, diagB);
+      const areaRatio = Math.min(areaA, areaB) / Math.max(areaA, areaB);
+
+      const isDup =
+        iou >= iouThreshold ||
+        (iou >= moderateIou && centerDistRatio <= 0.2 && areaRatio >= 0.5);
+      if (isDup) {
+        scoredPairs.push({
+          iou,
+          negCenterDistRatio: -centerDistRatio,
+          exIdx,
+          candIdx,
+        });
+      }
+    }
+  }
+
+  scoredPairs.sort(
+    (p, q) => q.iou - p.iou || q.negCenterDistRatio - p.negCenterDistRatio
+  );
+  const matchedEx = new Set<number>();
+  const matchedCand = new Set<number>();
+  for (const pair of scoredPairs) {
+    if (matchedEx.has(pair.exIdx) || matchedCand.has(pair.candIdx)) continue;
+    matchedEx.add(pair.exIdx);
+    matchedCand.add(pair.candIdx);
+  }
+
+  return candidates.filter((_, idx) => !matchedCand.has(idx));
+}
+
 export function ManualAnnotatorView() {
   const router = useRouter();
   const searchParams = useSearchParams();
@@ -151,6 +237,7 @@ export function ManualAnnotatorView() {
     projectSlug,
     fetchScope,
     annotationStatusFilter,
+    pullWithAnnotations,
     sourceBatchId,
     sourceAnnotationJobId,
     assigneeEmail,
@@ -232,12 +319,24 @@ export function ManualAnnotatorView() {
   const [smartBusy, setSmartBusy] = useState<boolean>(false);
   const [smartStatusMsg, setSmartStatusMsg] = useState<string | null>(null);
 
-  // Find Objects with AI: ViT Reference Bank + OWLv2 Visual Embed + Text Prompts
+  // Find Objects with AI: ViT Reference Bank / YOLOv8 Hand + Text Prompts
   const [findOpen, setFindOpen] = useState<boolean>(false);
   const [findMode, setFindMode] = useState<FindAiMode>("vit_ref");
   const [owlModelId, setOwlModelId] = useState<OwlModelId>(
     () => loadSelectedOwlModelId() ?? "google/owlv2-base-patch16-ensemble"
   );
+  const [useYoloHandAi, setUseYoloHandAi] = useState<boolean>(false);
+  const manualAiModel: ManualAiModelChoice = useYoloHandAi
+    ? "yolov8-hand-detect"
+    : owlModelId;
+  const [yoloHandConf, setYoloHandConf] = useState<number>(0.25);
+  const [yoloHandNmsIou, setYoloHandNmsIou] = useState<number>(0.55);
+  const yoloHandDetector = useMemo(
+    () => models?.detectors?.find((d) => d.id === "yolov8-hand-detect") ?? null,
+    [models?.detectors]
+  );
+  const yoloHandAvailable = yoloHandDetector ? yoloHandDetector.available : true;
+  const yoloHandNote = yoloHandDetector?.note;
   const [visualDrawMode, setVisualDrawMode] = useState<VisualDrawMode>(null);
 
   useEffect(() => {
@@ -245,12 +344,29 @@ export function ManualAnnotatorView() {
   }, [owlModelId]);
   const [vitRefsByItem, setVitRefsByItem] = useState<Record<string, string[]>>({});
   const [vitRefsLoadedJobId, setVitRefsLoadedJobId] = useState<string>("");
+  const [vitPoolHydratedJobId, setVitPoolHydratedJobId] = useState<string>("");
   const [vitBankDirty, setVitBankDirty] = useState<boolean>(false);
   const [vitIndexing, setVitIndexing] = useState<boolean>(false);
   const [vitClassSummaries, setVitClassSummaries] = useState<
     VisualEmbedClassSummary[]
   >([]);
   const [vitSkipAnnotated, setVitSkipAnnotated] = useState<boolean>(true);
+  const [autoTagVitRef, setAutoTagVitRef] = useState<boolean>(false);
+  const [previousClassRefs, setPreviousClassRefs] = useState<
+    VitPrevClassRefSummary[]
+  >([]);
+  const [usePreviousRefs, setUsePreviousRefs] = useState<boolean>(false);
+  const [prevLoadedCount, setPrevLoadedCount] = useState<number>(0);
+  const [prevLoadedNegCount, setPrevLoadedNegCount] = useState<number>(0);
+  const [prevLoadedClasses, setPrevLoadedClasses] = useState<string[]>([]);
+  const [vitNegatives, setVitNegatives] = useState<VitNegPoolEntry[]>([]);
+  const [pendingDraftsByItem, setPendingDraftsByItem] = useState<
+    Record<string, AutoDetection[]>
+  >({});
+  const pendingDraftsRef = useRef<Record<string, AutoDetection[]>>({});
+  pendingDraftsRef.current = pendingDraftsByItem;
+  const skipNextBackendPoolSaveRef = useRef<boolean>(false);
+  const poolFetchSeqRef = useRef<number>(0);
   const [selectedAiClasses, setSelectedAiClasses] = useState<string[]>([]);
   const [selectedAiClassesLoadedJobId, setSelectedAiClassesLoadedJobId] =
     useState<string>("");
@@ -450,6 +566,22 @@ export function ManualAnnotatorView() {
     [currentIndex, queueItems]
   );
 
+  const getEffectiveItemDetections = useCallback(
+    (itemId: string): AutoDetection[] => {
+      if (currentItem && currentItem.id === itemId) {
+        return draftDetections;
+      }
+      return (
+        pendingDraftsByItem[itemId] ??
+        itemsById.get(itemId)?.detections ??
+        []
+      );
+    },
+    [currentItem, draftDetections, itemsById, pendingDraftsByItem]
+  );
+  const getEffectiveDetsRef = useRef(getEffectiveItemDetections);
+  getEffectiveDetsRef.current = getEffectiveItemDetections;
+
   const activeBatchId = useMemo(
     () => (batchFilter !== "all" ? batchFilter : currentItem?.batchId || "all"),
     [batchFilter, currentItem?.batchId]
@@ -477,7 +609,9 @@ export function ManualAnnotatorView() {
     }
     if (loadedItemIdRef.current !== currentItem.id) {
       loadedItemIdRef.current = currentItem.id;
-      setDraftDetections(cloneDetections(currentItem.detections));
+      const latestDets =
+        pendingDraftsRef.current[currentItem.id] ?? currentItem.detections;
+      setDraftDetections(cloneDetections(latestDets));
       setUndoStack([]);
       setRedoStack([]);
       setDirty(false);
@@ -567,10 +701,7 @@ export function ManualAnnotatorView() {
       ensureEntry(cc.name);
     }
     for (const it of allItems) {
-      const dets =
-        currentItem && it.id === currentItem.id
-          ? draftDetections
-          : it.detections;
+      const dets = getEffectiveItemDetections(it.id);
       for (const det of dets) {
         const entry = ensureEntry(det.label);
         entry.frames.add(it.id);
@@ -586,7 +717,7 @@ export function ManualAnnotatorView() {
         boxCount: e.boxCount,
       };
     });
-  }, [allItems, currentItem, draftDetections, mergedClassColors]);
+  }, [allItems, getEffectiveItemDetections, mergedClassColors]);
 
   type QueuedSave = {
     jobId: string;
@@ -634,6 +765,14 @@ export function ManualAnnotatorView() {
           const hasMoreForSameItem = queuedSavesRef.current.some(
             (q) => q.itemId === task.itemId
           );
+          if (!hasMoreForSameItem) {
+            setPendingDraftsByItem((prev) => {
+              if (!(task.itemId in prev)) return prev;
+              const copy = { ...prev };
+              delete copy[task.itemId];
+              return copy;
+            });
+          }
           if (activeItemIdRef.current === task.itemId && !hasMoreForSameItem) {
             setDirty(false);
             setSaveState("saved");
@@ -670,6 +809,10 @@ export function ManualAnnotatorView() {
       if (!jobDetail) return Promise.resolve(false);
       return new Promise<boolean>((resolve) => {
         const snapshot = cloneDetections(nextDetections);
+        setPendingDraftsByItem((prev) => ({
+          ...prev,
+          [targetItem.id]: snapshot,
+        }));
         const existingIdx = queuedSavesRef.current.findIndex(
           (q) => q.jobId === jobDetail.id && q.itemId === targetItem.id
         );
@@ -714,6 +857,82 @@ export function ManualAnnotatorView() {
     [persistItem]
   );
 
+  const ensureClassSelectedInAi = useCallback((className: string) => {
+    const clean = className.trim();
+    if (!clean) return;
+    setSelectedAiClasses((prev) =>
+      prev.some((c) => c.trim().toLowerCase() === clean.toLowerCase())
+        ? prev
+        : [...prev, clean]
+    );
+  }, []);
+
+  const syncVitRefsAfterDetectionEdit = useCallback(
+    (
+      itemId: string,
+      prevDets: AutoDetection[],
+      nextDets: AutoDetection[],
+      autoTagNewManualBoxes: boolean
+    ) => {
+      const prevById = new Map(prevDets.map((d) => [d.id, d]));
+      const nextById = new Map(nextDets.map((d) => [d.id, d]));
+      const existingPinned = vitRefsByItem[itemId] || [];
+      const surviving = existingPinned.filter((id) => nextById.has(id));
+
+      const mutatedPinned = surviving.some((id) => {
+        const prevDet = prevById.get(id);
+        const nextDet = nextById.get(id);
+        if (!prevDet || !nextDet) return true;
+        if (prevDet.label !== nextDet.label) {
+          ensureClassSelectedInAi(nextDet.label);
+        }
+        return (
+          prevDet.label !== nextDet.label ||
+          JSON.stringify(prevDet.bbox_2d) !== JSON.stringify(nextDet.bbox_2d)
+        );
+      });
+
+      const autoTaggedDets = autoTagNewManualBoxes
+        ? nextDets.filter(
+            (d) => !prevById.has(d.id) && /^(box|poly|sam)-/.test(d.id)
+          )
+        : [];
+
+      const nextPinned =
+        autoTaggedDets.length > 0
+          ? Array.from(
+              new Set([...surviving, ...autoTaggedDets.map((d) => d.id)])
+            )
+          : surviving;
+
+      const listChanged =
+        nextPinned.length !== existingPinned.length ||
+        nextPinned.some((id, idx) => existingPinned[idx] !== id);
+
+      if (listChanged) {
+        setVitRefsByItem((prev) => {
+          const copy = { ...prev };
+          if (nextPinned.length > 0) copy[itemId] = nextPinned;
+          else delete copy[itemId];
+          return copy;
+        });
+      }
+
+      if (autoTaggedDets.length > 0) {
+        for (const det of autoTaggedDets) {
+          ensureClassSelectedInAi(det.label.trim() || "object");
+        }
+        setVitBankDirty(true);
+        setVitBankFeedback(
+          `Auto-tagged +${autoTaggedDets.length} crisp box(es) into ViT Reference Pool`
+        );
+      } else if (listChanged || mutatedPinned) {
+        setVitBankDirty(true);
+      }
+    },
+    [ensureClassSelectedInAi, vitRefsByItem]
+  );
+
   const handleDetectionsChange = useCallback(
     (next: AutoDetection[], recordHistory = true) => {
       if (recordHistory) {
@@ -721,34 +940,12 @@ export function ManualAnnotatorView() {
         setRedoStack([]);
       }
       if (currentItem) {
-        const pinnedIds = vitRefsByItem[currentItem.id];
-        if (pinnedIds && pinnedIds.length > 0) {
-          const nextById = new Map(next.map((d) => [d.id, d]));
-          const prevById = new Map(draftDetections.map((d) => [d.id, d]));
-          const surviving = pinnedIds.filter((id) => nextById.has(id));
-          if (surviving.length !== pinnedIds.length) {
-            setVitRefsByItem((prev) => {
-              const copy = { ...prev };
-              if (surviving.length > 0) copy[currentItem.id] = surviving;
-              else delete copy[currentItem.id];
-              return copy;
-            });
-            setVitBankDirty(true);
-          } else {
-            const mutatedPinned = surviving.some((id) => {
-              const prevDet = prevById.get(id);
-              const nextDet = nextById.get(id);
-              if (!prevDet || !nextDet) return true;
-              return (
-                prevDet.label !== nextDet.label ||
-                JSON.stringify(prevDet.bbox_2d) !== JSON.stringify(nextDet.bbox_2d)
-              );
-            });
-            if (mutatedPinned) {
-              setVitBankDirty(true);
-            }
-          }
-        }
+        syncVitRefsAfterDetectionEdit(
+          currentItem.id,
+          draftDetections,
+          next,
+          recordHistory && autoTagVitRef
+        );
       }
       setDraftDetections(next);
       const changed =
@@ -759,7 +956,13 @@ export function ManualAnnotatorView() {
         enqueueAutoSave(currentItem, next);
       }
     },
-    [currentItem, draftDetections, enqueueAutoSave, vitRefsByItem]
+    [
+      autoTagVitRef,
+      currentItem,
+      draftDetections,
+      enqueueAutoSave,
+      syncVitRefsAfterDetectionEdit,
+    ]
   );
 
   const handleCommitDragEdit = useCallback(
@@ -783,6 +986,9 @@ export function ManualAnnotatorView() {
     const last = cloneDetections(undoStack[undoStack.length - 1]);
     setUndoStack((prev) => prev.slice(0, -1));
     setRedoStack((prev) => [...prev.slice(-49), cloneDetections(draftDetections)]);
+    if (currentItem) {
+      syncVitRefsAfterDetectionEdit(currentItem.id, draftDetections, last, false);
+    }
     setDraftDetections(last);
     const changed =
       JSON.stringify(last) !== JSON.stringify(currentItem?.detections ?? []);
@@ -791,13 +997,27 @@ export function ManualAnnotatorView() {
     if (currentItem) {
       enqueueAutoSave(currentItem, last);
     }
-  }, [currentItem, draftDetections, enqueueAutoSave, undoStack]);
+  }, [
+    currentItem,
+    draftDetections,
+    enqueueAutoSave,
+    syncVitRefsAfterDetectionEdit,
+    undoStack,
+  ]);
 
   const handleRedo = useCallback(() => {
     if (redoStack.length === 0) return;
     const next = cloneDetections(redoStack[redoStack.length - 1]);
     setRedoStack((prev) => prev.slice(0, -1));
     setUndoStack((prev) => [...prev.slice(-49), cloneDetections(draftDetections)]);
+    if (currentItem) {
+      syncVitRefsAfterDetectionEdit(
+        currentItem.id,
+        draftDetections,
+        next,
+        autoTagVitRef
+      );
+    }
     setDraftDetections(next);
     const changed =
       JSON.stringify(next) !== JSON.stringify(currentItem?.detections ?? []);
@@ -806,7 +1026,14 @@ export function ManualAnnotatorView() {
     if (currentItem) {
       enqueueAutoSave(currentItem, next);
     }
-  }, [currentItem, draftDetections, enqueueAutoSave, redoStack]);
+  }, [
+    autoTagVitRef,
+    currentItem,
+    draftDetections,
+    enqueueAutoSave,
+    redoStack,
+    syncVitRefsAfterDetectionEdit,
+  ]);
 
   const navigateToItem = useCallback(
     async (targetId: string) => {
@@ -944,12 +1171,85 @@ export function ManualAnnotatorView() {
     visualUseSamMasks,
   ]);
 
-  // Load & save session-scoped pinned ViT Reference boxes per job
+  const buildPoolEntriesFromMap = useCallback(
+    (refsMap: Record<string, string[]>): VitPoolEntry[] => {
+      const entries: VitPoolEntry[] = [];
+      for (const [iid, detIds] of Object.entries(refsMap)) {
+        if (!detIds || detIds.length === 0) continue;
+        const dets = getEffectiveDetsRef.current(iid);
+        const byId = new Map(dets.map((d) => [d.id, d]));
+        for (const did of detIds) {
+          const det = byId.get(did);
+          if (!det || det.bbox_2d.length !== 4) continue;
+          entries.push({
+            itemId: iid,
+            detectionId: det.id,
+            label: det.label.trim() || "object",
+            bbox_2d: [...det.bbox_2d],
+          });
+        }
+      }
+      return entries;
+    },
+    []
+  );
+
+  const refreshVitPoolFromBackend = useCallback(
+    async (jid: string, modelId: OwlModelId, hydrateRefs: boolean) => {
+      if (!jid || backendStatus !== "online") return;
+      const seq = ++poolFetchSeqRef.current;
+      try {
+        const res = await fetchVitPoolStateApi(backendUrl, jid, modelId);
+        if (seq !== poolFetchSeqRef.current) return;
+        setPreviousClassRefs(res.previousClassRefs);
+        setVitNegatives(res.negativeRefs ?? []);
+        const ckptActive = Boolean(res.usePreviousCheckpoint);
+        setUsePreviousRefs(ckptActive);
+        setPrevLoadedCount(ckptActive ? (res.checkpointExemplarCount ?? 0) : 0);
+        setPrevLoadedNegCount(ckptActive ? (res.checkpointNegCount ?? 0) : 0);
+        setPrevLoadedClasses(ckptActive ? (res.checkpointClasses ?? []) : []);
+        if (hydrateRefs) {
+          const backendRefs = res.refsByItem || {};
+          if (Object.keys(backendRefs).length > 0) {
+            skipNextBackendPoolSaveRef.current = true;
+            setVitRefsByItem(backendRefs);
+            setVitBankDirty(true);
+          } else {
+            const legacy = loadVitRefsForJob(jid);
+            if (Object.keys(legacy).length > 0) {
+              const entries = buildPoolEntriesFromMap(legacy);
+              if (entries.length > 0) {
+                void saveVitPoolApi(backendUrl, jid, entries).catch(() => {});
+              }
+            }
+            if (ckptActive) {
+              setVitBankDirty(true);
+            }
+          }
+          setVitPoolHydratedJobId(jid);
+        }
+      } catch {
+        if (hydrateRefs && seq === poolFetchSeqRef.current) {
+          setVitPoolHydratedJobId(jid);
+        }
+      }
+    },
+    [backendStatus, backendUrl, buildPoolEntriesFromMap]
+  );
+
+  // Load & save session-scoped + SQLite-persisted ViT Reference Pool per job
   useEffect(() => {
     const jid = jobDetail?.id || "";
     if (!jid) {
       setVitRefsByItem({});
       setVitRefsLoadedJobId("");
+      setVitPoolHydratedJobId("");
+      setPreviousClassRefs([]);
+      setUsePreviousRefs(false);
+      setPrevLoadedCount(0);
+      setPrevLoadedNegCount(0);
+      setPrevLoadedClasses([]);
+      setVitNegatives([]);
       setVitBankDirty(false);
       setVitClassSummaries([]);
       setVitBankFeedback(null);
@@ -957,13 +1257,34 @@ export function ManualAnnotatorView() {
     }
     if (vitRefsLoadedJobId !== jid) {
       const restored = loadVitRefsForJob(jid);
+      skipNextBackendPoolSaveRef.current = true;
       setVitRefsByItem(restored);
       setVitRefsLoadedJobId(jid);
+      setVitPoolHydratedJobId("");
+      setUsePreviousRefs(false);
+      setPrevLoadedCount(0);
+      setPrevLoadedNegCount(0);
+      setPrevLoadedClasses([]);
+      setVitNegatives([]);
       setVitBankDirty(Object.keys(restored).length > 0);
       setVitClassSummaries([]);
       setVitBankFeedback(null);
     }
   }, [jobDetail?.id, vitRefsLoadedJobId]);
+
+  useEffect(() => {
+    const jid = jobDetail?.id || "";
+    if (!jid || backendStatus !== "online") return;
+    if (vitPoolHydratedJobId !== jid) {
+      void refreshVitPoolFromBackend(jid, owlModelId, true);
+    }
+  }, [
+    backendStatus,
+    jobDetail?.id,
+    owlModelId,
+    refreshVitPoolFromBackend,
+    vitPoolHydratedJobId,
+  ]);
 
   useEffect(() => {
     setVisualTopScore(null);
@@ -974,6 +1295,33 @@ export function ManualAnnotatorView() {
     if (!vitRefsLoadedJobId || vitRefsLoadedJobId !== jobDetail?.id) return;
     saveVitRefsForJob(vitRefsLoadedJobId, vitRefsByItem);
   }, [jobDetail?.id, vitRefsByItem, vitRefsLoadedJobId]);
+
+  useEffect(() => {
+    const jid = jobDetail?.id || "";
+    if (
+      !jid ||
+      vitPoolHydratedJobId !== jid ||
+      backendStatus !== "online"
+    ) {
+      return;
+    }
+    if (skipNextBackendPoolSaveRef.current) {
+      skipNextBackendPoolSaveRef.current = false;
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      const entries = buildPoolEntriesFromMap(vitRefsByItem);
+      void saveVitPoolApi(backendUrl, jid, entries).catch(() => {});
+    }, 120);
+    return () => window.clearTimeout(timer);
+  }, [
+    backendStatus,
+    backendUrl,
+    buildPoolEntriesFromMap,
+    jobDetail?.id,
+    vitPoolHydratedJobId,
+    vitRefsByItem,
+  ]);
 
   useEffect(() => {
     const jid = jobDetail?.id || "";
@@ -1025,10 +1373,7 @@ export function ManualAnnotatorView() {
     if (selectedAiClassLowSet.size === 0) return filtered;
     for (const [iid, detIds] of Object.entries(vitRefsByItem)) {
       if (!detIds || detIds.length === 0) continue;
-      const detList =
-        currentItem && currentItem.id === iid
-          ? draftDetections
-          : itemsById.get(iid)?.detections ?? [];
+      const detList = getEffectiveItemDetections(iid);
       const wanted = new Set(detIds);
       const matchingIds = detList
         .filter(
@@ -1042,13 +1387,7 @@ export function ManualAnnotatorView() {
       }
     }
     return filtered;
-  }, [
-    currentItem,
-    draftDetections,
-    itemsById,
-    selectedAiClassLowSet,
-    vitRefsByItem,
-  ]);
+  }, [getEffectiveItemDetections, selectedAiClassLowSet, vitRefsByItem]);
 
   const vitRefDetIdsForCurrent = useMemo(
     () => new Set(currentItem ? activeVitRefsByItem[currentItem.id] || [] : []),
@@ -1068,31 +1407,40 @@ export function ManualAnnotatorView() {
   const annotatedItemsCount = useMemo(
     () =>
       allItems.filter((it) => {
-        const dets =
-          currentItem && it.id === currentItem.id
-            ? draftDetections
-            : it.detections;
+        const dets = getEffectiveItemDetections(it.id);
         if (selectedAiClassLowSet.size === 0) return false;
         return dets.some((d) =>
           selectedAiClassLowSet.has((d.label.trim() || "object").toLowerCase())
         );
       }).length,
-    [allItems, currentItem, draftDetections, selectedAiClassLowSet]
+    [allItems, getEffectiveItemDetections, selectedAiClassLowSet]
+  );
+
+  const activeVitNegatives = useMemo(() => {
+    if (selectedAiClassLowSet.size === 0) return [];
+    return vitNegatives.filter((n) =>
+      selectedAiClassLowSet.has((n.label.trim() || "object").toLowerCase())
+    );
+  }, [selectedAiClassLowSet, vitNegatives]);
+
+  const pooledNegativesForCurrent = useMemo(
+    () =>
+      currentItem
+        ? activeVitNegatives.filter((n) => n.itemId === currentItem.id)
+        : [],
+    [activeVitNegatives, currentItem]
   );
 
   const { refImageCount, refBoxCount, vitClassBadges } = useMemo(() => {
     const clsStats = new Map<
       string,
-      { label: string; count: number; items: Set<string> }
+      { label: string; count: number; items: Set<string>; negCount: number }
     >();
     let imgs = 0;
     let boxes = 0;
     for (const [iid, detIds] of Object.entries(activeVitRefsByItem)) {
       if (!detIds || detIds.length === 0) continue;
-      const detList =
-        currentItem && currentItem.id === iid
-          ? draftDetections
-          : itemsById.get(iid)?.detections ?? [];
+      const detList = getEffectiveItemDetections(iid);
       const wanted = new Set(detIds);
       const matched = detList.filter((d) => wanted.has(d.id));
       if (matched.length === 0) continue;
@@ -1103,18 +1451,33 @@ export function ManualAnnotatorView() {
         const k = rawLbl.toLowerCase();
         let entry = clsStats.get(k);
         if (!entry) {
-          entry = { label: rawLbl, count: 0, items: new Set() };
+          entry = { label: rawLbl, count: 0, items: new Set(), negCount: 0 };
           clsStats.set(k, entry);
         }
         entry.count += 1;
         entry.items.add(iid);
       }
     }
+    for (const neg of activeVitNegatives) {
+      const rawLbl = neg.label.trim() || "object";
+      const k = rawLbl.toLowerCase();
+      let entry = clsStats.get(k);
+      if (!entry) {
+        entry = { label: rawLbl, count: 0, items: new Set(), negCount: 0 };
+        clsStats.set(k, entry);
+      }
+      entry.negCount += 1;
+    }
     const badges = Array.from(clsStats.values())
-      .map((e) => ({ label: e.label, count: e.count, imageCount: e.items.size }))
+      .map((e) => ({
+        label: e.label,
+        count: e.count,
+        imageCount: e.items.size,
+        negativeCount: e.negCount,
+      }))
       .sort((a, b) => a.label.localeCompare(b.label));
     return { refImageCount: imgs, refBoxCount: boxes, vitClassBadges: badges };
-  }, [activeVitRefsByItem, currentItem, draftDetections, itemsById]);
+  }, [activeVitNegatives, activeVitRefsByItem, getEffectiveItemDetections]);
 
   const isCurrentFramePinned = useMemo(() => {
     if (!currentItem || currentMatchingDetIds.length === 0) return false;
@@ -1129,8 +1492,7 @@ export function ManualAnnotatorView() {
     for (const [iid, detIds] of Object.entries(activeVitRefsByItem)) {
       if (!detIds || detIds.length === 0) continue;
       const it = itemsById.get(iid);
-      const isCur = currentItem && currentItem.id === iid;
-      const detList = isCur ? draftDetections : it?.detections ?? [];
+      const detList = getEffectiveItemDetections(iid);
       const wanted = new Set(detIds);
       const matched = detList.filter((d) => wanted.has(d.id));
       if (matched.length === 0) continue;
@@ -1146,17 +1508,14 @@ export function ManualAnnotatorView() {
       });
     }
     return out.sort((a, b) => a.seqIndex - b.seqIndex);
-  }, [activeVitRefsByItem, currentItem, draftDetections, itemsById]);
+  }, [activeVitRefsByItem, getEffectiveItemDetections, itemsById]);
 
   const allAnnotatedPinned = useMemo(() => {
     if (annotatedItemsCount === 0 || selectedAiClassLowSet.size === 0) {
       return false;
     }
     for (const it of allItems) {
-      const dets =
-        currentItem && it.id === currentItem.id
-          ? draftDetections
-          : it.detections;
+      const dets = getEffectiveItemDetections(it.id);
       const matching = dets.filter((d) =>
         selectedAiClassLowSet.has((d.label.trim() || "object").toLowerCase())
       );
@@ -1171,8 +1530,7 @@ export function ManualAnnotatorView() {
     activeVitRefsByItem,
     allItems,
     annotatedItemsCount,
-    currentItem,
-    draftDetections,
+    getEffectiveItemDetections,
     selectedAiClassLowSet,
   ]);
 
@@ -1209,7 +1567,7 @@ export function ManualAnnotatorView() {
     return null;
   }, [activeItemId, queueItems, stagedVisualHitsByItem, totalStagedOverlayItems]);
 
-  const clearVisualSessionLocal = useCallback(() => {
+  const clearVisualSessionLocal = useCallback((preserveCheckpoint = false) => {
     visualBatchAbortRef.current?.abort();
     visualBatchAbortRef.current = null;
     visualSearchAbortRef.current?.abort();
@@ -1228,6 +1586,12 @@ export function ManualAnnotatorView() {
     setVisualTopObjectness(null);
     setVisualPosCount(0);
     setVisualNegCount(0);
+    if (!preserveCheckpoint) {
+      setPrevLoadedCount(0);
+      setPrevLoadedNegCount(0);
+      setPrevLoadedClasses([]);
+      setUsePreviousRefs(false);
+    }
     setVisualLastLatency(null);
     setVisualMatchedIou(null);
     setVisualError(null);
@@ -1245,7 +1609,8 @@ export function ManualAnnotatorView() {
     setManualFetchProgress(null);
     setManualFetchError(null);
     setFetchModalOpen(false);
-    clearVisualSessionLocal();
+    clearVisualSessionLocal(true);
+    setVitPoolHydratedJobId("");
   }, [clearVisualSessionLocal, sessionEpoch]);
 
   useEffect(() => {
@@ -1256,24 +1621,11 @@ export function ManualAnnotatorView() {
     };
   }, []);
 
-  const buildVitRefsFromMap = useCallback(
-    async (
-      refsMap: Record<string, string[]>,
-      searchCurrent: boolean,
-      owlModelOverride?: OwlModelId,
-      targetClassesOverride?: string[]
-    ): Promise<string | null> => {
-      if (!jobDetail || backendStatus !== "online") return null;
-      const effOwlModelId = owlModelOverride ?? owlModelId;
-      const effClasses = targetClassesOverride ?? selectedAiClasses;
+  const buildFilteredRefsPayload = useCallback(
+    (refsMap: Record<string, string[]>, classesList: string[]) => {
       const effClassLowSet = new Set(
-        effClasses.map((c) => c.trim().toLowerCase()).filter(Boolean)
+        classesList.map((c) => c.trim().toLowerCase()).filter(Boolean)
       );
-      if (availableClassOptions.length > 0 && effClassLowSet.size === 0) {
-        setVisualError("Select at least one target class to index or search.");
-        return null;
-      }
-
       const references: {
         itemId: string;
         detectionIds: string[];
@@ -1282,44 +1634,65 @@ export function ManualAnnotatorView() {
 
       for (const [iid, detIds] of Object.entries(refsMap)) {
         if (!detIds || detIds.length === 0) continue;
-        if (currentItem && iid === currentItem.id) {
-          const validIds = new Set(
-            draftDetections
-              .filter(
-                (d) =>
-                  effClassLowSet.size === 0 ||
-                  effClassLowSet.has((d.label.trim() || "object").toLowerCase())
-              )
-              .map((d) => d.id)
-          );
-          const filtered = detIds.filter((id) => validIds.has(id));
-          if (filtered.length > 0) {
-            references.push({
-              itemId: iid,
-              detectionIds: filtered,
-              inlineDetections: draftDetections,
-            });
-          }
-        } else {
-          const it = itemsById.get(iid);
-          if (!it) continue;
-          const validIds = new Set(
-            it.detections
-              .filter(
-                (d) =>
-                  effClassLowSet.size === 0 ||
-                  effClassLowSet.has((d.label.trim() || "object").toLowerCase())
-              )
-              .map((d) => d.id)
-          );
-          const filtered = detIds.filter((id) => validIds.has(id));
-          if (filtered.length > 0) {
-            references.push({ itemId: iid, detectionIds: filtered });
-          }
+        const detList = getEffectiveItemDetections(iid);
+        const validIds = new Set(
+          detList
+            .filter(
+              (d) =>
+                effClassLowSet.size === 0 ||
+                effClassLowSet.has((d.label.trim() || "object").toLowerCase())
+            )
+            .map((d) => d.id)
+        );
+        const filtered = detIds.filter((id) => validIds.has(id));
+        if (filtered.length > 0) {
+          const needsInline =
+            Boolean(currentItem && iid === currentItem.id) ||
+            Boolean(pendingDraftsByItem[iid]);
+          references.push({
+            itemId: iid,
+            detectionIds: filtered,
+            ...(needsInline ? { inlineDetections: detList } : {}),
+          });
         }
       }
+      return references;
+    },
+    [currentItem, getEffectiveItemDetections, pendingDraftsByItem]
+  );
 
-      if (references.length === 0) {
+  const buildVitRefsFromMap = useCallback(
+    async (
+      refsMap: Record<string, string[]>,
+      searchCurrent: boolean,
+      owlModelOverride?: OwlModelId,
+      targetClassesOverride?: string[],
+      includePreviousOverride?: boolean | null
+    ): Promise<string | null> => {
+      if (!jobDetail || backendStatus !== "online") return null;
+      const effOwlModelId = owlModelOverride ?? owlModelId;
+      const effClasses = targetClassesOverride ?? selectedAiClasses;
+      const effIncludePrevious =
+        includePreviousOverride !== undefined
+          ? includePreviousOverride
+          : vitPoolHydratedJobId === jobDetail.id
+            ? usePreviousRefs
+            : undefined;
+      const effClassLowSet = new Set(
+        effClasses.map((c) => c.trim().toLowerCase()).filter(Boolean)
+      );
+      if (availableClassOptions.length > 0 && effClassLowSet.size === 0) {
+        setVisualError("Select at least one target class to index or search.");
+        return null;
+      }
+
+      const references = buildFilteredRefsPayload(refsMap, effClasses);
+
+      if (
+        references.length === 0 &&
+        !effIncludePrevious &&
+        includePreviousOverride !== null
+      ) {
         setVisualError(
           "No pinned boxes match the selected target classes. Pin matching boxes or select more classes."
         );
@@ -1353,20 +1726,48 @@ export function ManualAnnotatorView() {
           useSamMasks: visualUseSamMasks,
           samRefinerId: smartSamRefinerId,
           complexity: smartComplexity,
+          includePrevious: effIncludePrevious,
+          preserveDrawn: true,
+          savePool: true,
+          saveAsPrevious: true,
         });
         skipAutoSearchItemRef.current = currentItem?.id || "";
         setVisualQueryId(res.queryId);
         setVitClassSummaries(res.classes);
         setVisualPosCount(res.totalExemplars);
         setVisualNegCount(res.totalNegatives);
+        setPrevLoadedCount(res.previousExemplarsCount ?? 0);
+        setPrevLoadedNegCount(res.previousNegativesCount ?? 0);
+        setPrevLoadedClasses(res.previousClassesLoaded ?? []);
         setVitBankDirty(false);
+        const cachedBoxes = res.reusedCachedBoxes ?? 0;
+        const newImgs = res.newlyEmbeddedImages ?? 0;
+        const prevCnt = res.previousExemplarsCount ?? 0;
+        const prevNegCnt = res.previousNegativesCount ?? 0;
+        const cacheNote =
+          cachedBoxes > 0 && newImgs > 0
+            ? `${cachedBoxes} cached · ${newImgs} new img`
+            : newImgs === 0 && cachedBoxes > 0
+              ? `${cachedBoxes} cached (0 re-embedded)`
+              : newImgs > 0
+                ? `${newImgs} new img embedded`
+                : "loaded";
+        const prevNote =
+          prevCnt > 0
+            ? prevNegCnt > 0
+              ? ` + ${prevCnt} prev (−${prevNegCnt} neg)`
+              : ` + ${prevCnt} prev`
+            : "";
+        const curNegCnt = Math.max(0, res.totalNegatives - prevNegCnt);
+        const curNegNote = curNegCnt > 0 ? `, −${curNegCnt} neg` : "";
         setVitBankFeedback(
-          `Active & Indexed: ${res.totalExemplars} box(es) across ${res.totalRefImages} frame(s) (${res.latencySec.toFixed(2)}s)`
+          `Active & Indexed: ${res.totalExemplars} box(es)${curNegNote} (${cacheNote}${prevNote} · ${res.latencySec.toFixed(2)}s)`
         );
         setVisualLastLatency(res.latencySec);
         setVisualExemplarsRedo([]);
         setCanUndoVisualEx(false);
         setCanRedoVisualEx(false);
+        void refreshVitPoolFromBackend(jobDetail.id, effOwlModelId, false);
         if (searchCurrent && currentItem) {
           setShowVisualOverlay(true);
           setDismissedVisualItemIds((prev) => {
@@ -1406,20 +1807,23 @@ export function ManualAnnotatorView() {
       availableClassOptions.length,
       backendStatus,
       backendUrl,
+      buildFilteredRefsPayload,
       currentItem,
       dirty,
       draftDetections,
       jobDetail,
-      itemsById,
       owlModelId,
       persistItem,
+      refreshVitPoolFromBackend,
       selectedAiClasses,
       smartComplexity,
       smartSamRefinerId,
+      usePreviousRefs,
       visualMinObjectness,
       visualQueryId,
       visualThreshold,
       visualUseSamMasks,
+      vitPoolHydratedJobId,
     ]
   );
 
@@ -1544,11 +1948,11 @@ export function ManualAnnotatorView() {
       const remaining = Object.keys(nextMap).filter(
         (k) => (nextMap[k] || []).length > 0
       );
-      if (remaining.length === 0) {
+      if (remaining.length === 0 && !usePreviousRefs) {
         setVitRefsByItem({});
         setVitBankDirty(false);
         setVitClassSummaries([]);
-        setVitBankFeedback("Unpinned frame — ViT Reference Bank cleared");
+        setVitBankFeedback("Removed frame — ViT Reference Pool cleared");
         const prevQid = visualQueryId;
         clearVisualSessionLocal();
         if (jobDetail?.id && prevQid) {
@@ -1560,7 +1964,7 @@ export function ManualAnnotatorView() {
       }
       setVitRefsByItem(nextMap);
       setVitBankDirty(true);
-      setVitBankFeedback("Frame unpinned — re-indexing remaining refs...");
+      setVitBankFeedback("Removed frame from pool — re-indexing remaining refs...");
       if (backendStatus === "online") {
         void buildVitRefsFromMap(nextMap, false);
       }
@@ -1579,7 +1983,7 @@ export function ManualAnnotatorView() {
     setFindOpen(true);
     setFindMode("vit_ref");
     setVitBankFeedback(
-      `Pinned frame #${currentItem.seqIndex} (+${currentMatchingDetIds.length} matching box) — indexing...`
+      `Added frame #${currentItem.seqIndex} (+${currentMatchingDetIds.length} box) — indexing...`
     );
     if (backendStatus === "online") {
       void buildVitRefsFromMap(nextMap, false);
@@ -1593,6 +1997,7 @@ export function ManualAnnotatorView() {
     currentMatchingDetIds,
     isCurrentFramePinned,
     jobDetail?.id,
+    usePreviousRefs,
     visualQueryId,
     vitRefsByItem,
   ]);
@@ -1604,11 +2009,11 @@ export function ManualAnnotatorView() {
       const remaining = Object.keys(nextMap).filter(
         (k) => (nextMap[k] || []).length > 0
       );
-      if (remaining.length === 0) {
+      if (remaining.length === 0 && !usePreviousRefs) {
         setVitRefsByItem({});
         setVitBankDirty(false);
         setVitClassSummaries([]);
-        setVitBankFeedback("Cleared all pinned ViT references");
+        setVitBankFeedback("Cleared all pooled ViT references");
         const prevQid = visualQueryId;
         clearVisualSessionLocal();
         if (jobDetail?.id && prevQid) {
@@ -1631,6 +2036,7 @@ export function ManualAnnotatorView() {
       buildVitRefsFromMap,
       clearVisualSessionLocal,
       jobDetail?.id,
+      usePreviousRefs,
       visualQueryId,
       vitRefsByItem,
     ]
@@ -1640,8 +2046,7 @@ export function ManualAnnotatorView() {
     if (!allItems.length || selectedAiClassLowSet.size === 0) return;
     const nextMap: Record<string, string[]> = {};
     for (const it of allItems) {
-      const dets =
-        currentItem && it.id === currentItem.id ? draftDetections : it.detections;
+      const dets = getEffectiveItemDetections(it.id);
       const matchedIds = dets
         .filter((d) =>
           selectedAiClassLowSet.has((d.label.trim() || "object").toLowerCase())
@@ -1660,14 +2065,13 @@ export function ManualAnnotatorView() {
       selectedAiClasses.length === availableClassOptions.length
         ? "all annotated frames"
         : `${selectedAiClasses.join(", ")} refs`;
-    setVitBankFeedback(`Indexing ${clsSummary}...`);
+    setVitBankFeedback(`Incrementally indexing ${clsSummary}...`);
     void buildVitRefsFromMap(nextMap, visualScope === "same_image");
   }, [
     allItems,
     availableClassOptions.length,
     buildVitRefsFromMap,
-    currentItem,
-    draftDetections,
+    getEffectiveItemDetections,
     selectedAiClassLowSet,
     selectedAiClasses,
     visualScope,
@@ -1676,6 +2080,206 @@ export function ManualAnnotatorView() {
   const handleIndexVitRefsNow = useCallback(() => {
     void ensureVitRefBankSynced(false);
   }, [ensureVitRefBankSynced]);
+
+  const handleLoadPreviousRefs = useCallback(async () => {
+    if (!jobDetail || backendStatus !== "online" || vitIndexing) return;
+    if (availableClassOptions.length > 0 && selectedAiClasses.length === 0) {
+      setVisualError(
+        "Select at least one target class before loading previous references."
+      );
+      return;
+    }
+    setVitIndexing(true);
+    setVisualError(null);
+    try {
+      const references = buildFilteredRefsPayload(
+        activeVitRefsByItem,
+        selectedAiClasses
+      );
+      const hasClassFilter =
+        availableClassOptions.length > 0 || selectedAiClasses.length > 0;
+      const res = await loadPreviousVitRefsApi(backendUrl, jobDetail.id, {
+        queryId: visualQueryId || null,
+        owlModelId,
+        targetClasses: hasClassFilter ? selectedAiClasses : undefined,
+        references,
+        searchItemId:
+          visualScope === "same_image" && currentItem ? currentItem.id : null,
+        threshold: visualThreshold,
+        minObjectness: visualMinObjectness,
+        nmsIou: 0.3,
+        useSamMasks: visualUseSamMasks,
+        samRefinerId: smartSamRefinerId,
+        complexity: smartComplexity,
+      });
+      skipAutoSearchItemRef.current = currentItem?.id || "";
+      setUsePreviousRefs(true);
+      setPrevLoadedCount(res.previousExemplarsCount ?? 0);
+      setPrevLoadedNegCount(res.previousNegativesCount ?? 0);
+      setPrevLoadedClasses(res.previousClassesLoaded ?? []);
+      setVisualQueryId(res.queryId);
+      setVitClassSummaries(res.classes);
+      setVisualPosCount(res.totalExemplars);
+      setVisualNegCount(res.totalNegatives);
+      setVitBankDirty(false);
+      setVisualLastLatency(res.latencySec);
+      setVisualExemplarsRedo([]);
+      setCanUndoVisualEx(false);
+      setCanRedoVisualEx(false);
+      for (const cls of res.previousClassesLoaded ?? []) {
+        ensureClassSelectedInAi(cls);
+      }
+      const prevCnt = res.previousExemplarsCount ?? 0;
+      const prevNegCnt = res.previousNegativesCount ?? 0;
+      const curPoolBoxes = Math.max(0, res.totalExemplars - prevCnt);
+      const negSuffix = prevNegCnt > 0 ? ` & −${prevNegCnt} neg` : "";
+      setVitBankFeedback(
+        curPoolBoxes > 0
+          ? `Loaded ${prevCnt} prev${negSuffix} + ${curPoolBoxes} pool = ${res.totalExemplars} active (${res.latencySec.toFixed(2)}s)`
+          : `Loaded ${prevCnt} previous box(es)${negSuffix} into RAM (${res.latencySec.toFixed(2)}s)`
+      );
+      void refreshVitPoolFromBackend(jobDetail.id, owlModelId, false);
+      if (visualScope === "same_image" && currentItem) {
+        setShowVisualOverlay(true);
+        setDismissedVisualItemIds((prev) => {
+          if (!prev.has(currentItem.id)) return prev;
+          const next = new Set(prev);
+          next.delete(currentItem.id);
+          return next;
+        });
+        setStagedVisualHitsByItem((prev) => {
+          const copy = { ...prev };
+          if (res.detections.length > 0) copy[currentItem.id] = res.detections;
+          else delete copy[currentItem.id];
+          return copy;
+        });
+        setVisualTopScore(res.topScore);
+        setVisualTopObjectness(res.topObjectness ?? null);
+      }
+    } catch (err) {
+      setVisualError(
+        err instanceof Error
+          ? err.message
+          : "Failed to load previous ViT references."
+      );
+    } finally {
+      setVitIndexing(false);
+    }
+  }, [
+    activeVitRefsByItem,
+    availableClassOptions.length,
+    backendStatus,
+    backendUrl,
+    buildFilteredRefsPayload,
+    currentItem,
+    ensureClassSelectedInAi,
+    jobDetail,
+    owlModelId,
+    refreshVitPoolFromBackend,
+    selectedAiClasses,
+    smartComplexity,
+    smartSamRefinerId,
+    visualMinObjectness,
+    visualQueryId,
+    visualScope,
+    visualThreshold,
+    visualUseSamMasks,
+    vitIndexing,
+  ]);
+
+  const handleUnloadPreviousRefs = useCallback(async () => {
+    if (!jobDetail) return;
+    if (backendStatus !== "online") {
+      setUsePreviousRefs(false);
+      setPrevLoadedCount(0);
+      setPrevLoadedNegCount(0);
+      setPrevLoadedClasses([]);
+      return;
+    }
+    setVitIndexing(true);
+    setVisualError(null);
+    try {
+      const references = buildFilteredRefsPayload(
+        activeVitRefsByItem,
+        selectedAiClasses
+      );
+      const hasClassFilter =
+        availableClassOptions.length > 0 || selectedAiClasses.length > 0;
+      const res = await unloadPreviousVitRefsApi(backendUrl, jobDetail.id, {
+        queryId: visualQueryId || null,
+        owlModelId,
+        targetClasses: hasClassFilter ? selectedAiClasses : undefined,
+        references,
+        searchItemId:
+          visualScope === "same_image" && currentItem ? currentItem.id : null,
+        threshold: visualThreshold,
+        minObjectness: visualMinObjectness,
+        nmsIou: 0.3,
+        useSamMasks: visualUseSamMasks,
+        samRefinerId: smartSamRefinerId,
+        complexity: smartComplexity,
+      });
+      setUsePreviousRefs(false);
+      setPrevLoadedCount(0);
+      setPrevLoadedNegCount(0);
+      setPrevLoadedClasses([]);
+      if (res.hasActiveQuery && res.buildResult) {
+        const b = res.buildResult;
+        setVisualQueryId(b.queryId);
+        setVitClassSummaries(b.classes);
+        setVisualPosCount(b.totalExemplars);
+        setVisualNegCount(b.totalNegatives);
+        setVitBankDirty(false);
+        setVisualLastLatency(b.latencySec);
+        setVitBankFeedback(
+          `Unloaded previous refs — using only this job's ${b.totalExemplars} box(es)`
+        );
+        if (visualScope === "same_image" && currentItem) {
+          setShowVisualOverlay(true);
+          setStagedVisualHitsByItem((prev) => {
+            const copy = { ...prev };
+            if (b.detections.length > 0) copy[currentItem.id] = b.detections;
+            else delete copy[currentItem.id];
+            return copy;
+          });
+          setVisualTopScore(b.topScore);
+          setVisualTopObjectness(b.topObjectness ?? null);
+        }
+      } else {
+        clearVisualSessionLocal(false);
+        setVitBankDirty(false);
+        setVitBankFeedback("Unloaded previous class references from RAM & checkpoint");
+      }
+      void refreshVitPoolFromBackend(jobDetail.id, owlModelId, false);
+    } catch (err) {
+      setVisualError(
+        err instanceof Error
+          ? err.message
+          : "Failed to unload previous ViT references."
+      );
+    } finally {
+      setVitIndexing(false);
+    }
+  }, [
+    activeVitRefsByItem,
+    availableClassOptions.length,
+    backendStatus,
+    backendUrl,
+    buildFilteredRefsPayload,
+    clearVisualSessionLocal,
+    currentItem,
+    jobDetail,
+    owlModelId,
+    refreshVitPoolFromBackend,
+    selectedAiClasses,
+    smartComplexity,
+    smartSamRefinerId,
+    visualMinObjectness,
+    visualQueryId,
+    visualScope,
+    visualThreshold,
+    visualUseSamMasks,
+  ]);
 
   const handleJumpToNextStagedOverlay = useCallback(() => {
     if (nextStagedOverlayItemId) {
@@ -1760,7 +2364,12 @@ export function ManualAnnotatorView() {
           setVitClassSummaries([]);
           setVisualPosCount(0);
           setVisualNegCount(0);
-          if (refBoxCount > 0) setVitBankDirty(true);
+          if (!usePreviousRefs) {
+            setPrevLoadedCount(0);
+            setPrevLoadedNegCount(0);
+            setPrevLoadedClasses([]);
+          }
+          if (refBoxCount > 0 || usePreviousRefs) setVitBankDirty(true);
         }
         setVisualError(
           err instanceof Error ? err.message : "Visual embed search failed."
@@ -1782,6 +2391,7 @@ export function ManualAnnotatorView() {
       selectedAiClasses,
       smartComplexity,
       smartSamRefinerId,
+      usePreviousRefs,
       visualMinObjectness,
       visualQueryId,
       visualThreshold,
@@ -1791,11 +2401,84 @@ export function ManualAnnotatorView() {
     ]
   );
 
+  const handleDetectYoloHandCurrentImage = useCallback(async () => {
+    if (!jobDetail || !currentItem || visualBatchProgress?.running) return;
+    visualSearchAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    visualSearchAbortRef.current = ctrl;
+    setVisualBusy(true);
+    setVisualError(null);
+    setShowVisualOverlay(true);
+    setDismissedVisualItemIds((prev) => {
+      if (!prev.has(currentItem.id)) return prev;
+      const next = new Set(prev);
+      next.delete(currentItem.id);
+      return next;
+    });
+    try {
+      const res = await findObjectsItemApi(
+        backendUrl,
+        jobDetail.id,
+        currentItem.id,
+        {
+          classes: mergedClassColors.map((c) => c.name),
+          confThreshold: yoloHandConf,
+          nmsIou: yoloHandNmsIou,
+          outputMode: visualUseSamMasks ? "both" : "bbox",
+          detector: "yolov8-hand-detect",
+          samRefinerId: visualUseSamMasks ? smartSamRefinerId : "none",
+        }
+      );
+      if (ctrl.signal.aborted) return;
+      const staged =
+        visualMergeMode === "replace_class"
+          ? res.detections
+          : filterNonDuplicateDetections(draftDetections, res.detections, 0.5);
+      setStagedVisualHitsByItem((prev) => {
+        const copy = { ...prev };
+        if (staged.length > 0) copy[currentItem.id] = staged;
+        else delete copy[currentItem.id];
+        return copy;
+      });
+      const topConf = res.detections.reduce(
+        (mx, d) => Math.max(mx, d.confidence ?? 0),
+        0
+      );
+      setVisualTopScore(res.detections.length > 0 ? topConf : 0);
+      setVisualLastLatency(res.latencySec);
+      setSmartStatusMsg(
+        `YOLOv8 Hand: staged ${staged.length} box(es) in ${res.latencySec.toFixed(2)}s`
+      );
+    } catch (err) {
+      if (ctrl.signal.aborted) return;
+      setVisualError(
+        err instanceof Error ? err.message : "YOLOv8 Hand detection failed."
+      );
+    } finally {
+      if (!ctrl.signal.aborted) {
+        setVisualBusy(false);
+      }
+    }
+  }, [
+    backendUrl,
+    currentItem,
+    draftDetections,
+    jobDetail,
+    mergedClassColors,
+    smartSamRefinerId,
+    visualBatchProgress?.running,
+    visualMergeMode,
+    visualUseSamMasks,
+    yoloHandConf,
+    yoloHandNmsIou,
+  ]);
+
   // Debounced live re-search when slider thresholds / SAM mask toggle change
   useEffect(() => {
     if (
       !findOpen ||
       findMode !== "vit_ref" ||
+      useYoloHandAi ||
       !visualQueryId ||
       vitBankDirty ||
       !showVisualOverlay ||
@@ -1842,20 +2525,26 @@ export function ManualAnnotatorView() {
     ) {
       return;
     }
-    if (refBoxCount > 0 && (vitBankDirty || !visualQueryId)) {
+    if (useYoloHandAi) {
+      void handleDetectYoloHandCurrentImage();
+      return;
+    }
+    if ((refBoxCount > 0 || usePreviousRefs) && (vitBankDirty || !visualQueryId)) {
       void ensureVitRefBankSynced(true);
     } else if (visualQueryId) {
       void runVisualSearchCurrentItem(visualQueryId);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [currentItem?.id, findMode, findOpen]);
+  }, [currentItem?.id, findMode, findOpen, useYoloHandAi]);
 
   const handleResetVisualQuery = useCallback(
     async (preserveDirty = true) => {
       const prevQid = visualQueryId;
       const jid = jobDetail?.id;
-      clearVisualSessionLocal();
-      if (preserveDirty && refBoxCount > 0) setVitBankDirty(true);
+      clearVisualSessionLocal(true);
+      if (preserveDirty && (refBoxCount > 0 || usePreviousRefs)) {
+        setVitBankDirty(true);
+      }
       setVitBankFeedback(null);
       setSmartStatusMsg("Visual query reset");
       if (jid && prevQid) {
@@ -1871,27 +2560,47 @@ export function ManualAnnotatorView() {
       clearVisualSessionLocal,
       jobDetail?.id,
       refBoxCount,
+      usePreviousRefs,
       visualQueryId,
     ]
   );
 
   const handleClearVitRefs = useCallback(() => {
+    const hadPrev = usePreviousRefs;
     setVitRefsByItem({});
-    setVitBankDirty(false);
+    setVitBankDirty(hadPrev);
     setVitClassSummaries([]);
-    setVitBankFeedback("Cleared all pinned ViT references");
+    setVitBankFeedback(
+      hadPrev
+        ? "Cleared current job pinned refs (previous checkpoint still active)"
+        : "Cleared all pooled ViT references"
+    );
     const prevQid = visualQueryId;
-    clearVisualSessionLocal();
-    setSmartStatusMsg("Cleared all pinned ViT references");
+    clearVisualSessionLocal(true);
+    setSmartStatusMsg("Cleared current job pooled ViT references");
+    if (jobDetail?.id && backendStatus === "online") {
+      void saveVitPoolApi(backendUrl, jobDetail.id, []).catch(() => {});
+    }
     if (jobDetail?.id && prevQid) {
       void visualEmbedResetApi(backendUrl, jobDetail.id, prevQid).catch(
         () => {}
       );
     }
-  }, [backendUrl, clearVisualSessionLocal, jobDetail?.id, visualQueryId]);
+  }, [
+    backendStatus,
+    backendUrl,
+    clearVisualSessionLocal,
+    jobDetail?.id,
+    usePreviousRefs,
+    visualQueryId,
+  ]);
 
   const handleDetectCurrentImage = useCallback(async () => {
     if (!jobDetail || !currentItem) return;
+    if (useYoloHandAi) {
+      await handleDetectYoloHandCurrentImage();
+      return;
+    }
     setShowVisualOverlay(true);
     setDismissedVisualItemIds((prev) => {
       if (!prev.has(currentItem.id)) return prev;
@@ -1899,7 +2608,7 @@ export function ManualAnnotatorView() {
       next.delete(currentItem.id);
       return next;
     });
-    if (refBoxCount > 0 && (vitBankDirty || !visualQueryId)) {
+    if ((refBoxCount > 0 || usePreviousRefs) && (vitBankDirty || !visualQueryId)) {
       await ensureVitRefBankSynced(true);
       return;
     }
@@ -1909,9 +2618,12 @@ export function ManualAnnotatorView() {
   }, [
     currentItem,
     ensureVitRefBankSynced,
+    handleDetectYoloHandCurrentImage,
     jobDetail,
     refBoxCount,
     runVisualSearchCurrentItem,
+    usePreviousRefs,
+    useYoloHandAi,
     visualQueryId,
     vitBankDirty,
   ]);
@@ -1939,7 +2651,7 @@ export function ManualAnnotatorView() {
           setSelectedAiClasses(effTargetClasses);
         }
         let activeQid = visualQueryId || null;
-        if (refBoxCount > 0 && (vitBankDirty || !activeQid)) {
+        if ((refBoxCount > 0 || usePreviousRefs) && (vitBankDirty || !activeQid)) {
           activeQid = await buildVitRefsFromMap(
             activeVitRefsByItem,
             false,
@@ -2038,12 +2750,14 @@ export function ManualAnnotatorView() {
       selectedAiClasses,
       smartComplexity,
       smartSamRefinerId,
+      usePreviousRefs,
       visualBatchProgress?.running,
       visualMinObjectness,
       visualQueryId,
       visualThreshold,
       visualUseSamMasks,
       vitBankDirty,
+      vitPoolHydratedJobId,
     ]
   );
 
@@ -2135,6 +2849,7 @@ export function ManualAnnotatorView() {
       selectedAiClasses,
       smartComplexity,
       smartSamRefinerId,
+      usePreviousRefs,
       visualBatchProgress?.running,
       visualMinObjectness,
       visualQueryId,
@@ -2159,42 +2874,283 @@ export function ManualAnnotatorView() {
     [handleVisualEmbedAdd]
   );
 
+  const handleConfirmNegativeBox = useCallback(
+    async (bbox: [number, number, number, number], targetLabel: string) => {
+      if (!jobDetail || !currentItem || visualBatchProgress?.running) return;
+      visualSearchAbortRef.current?.abort();
+      setVisualBusy(true);
+      setVisualError(null);
+      try {
+        const cleanLabel = targetLabel.trim() || activeClass.trim() || "object";
+        let effTargetClasses = selectedAiClasses;
+        if (
+          !selectedAiClasses.some(
+            (c) => c.toLowerCase() === cleanLabel.toLowerCase()
+          )
+        ) {
+          effTargetClasses = [...selectedAiClasses, cleanLabel];
+          setSelectedAiClasses(effTargetClasses);
+        }
+        let activeQid = visualQueryId || null;
+        if ((refBoxCount > 0 || usePreviousRefs) && (vitBankDirty || !activeQid)) {
+          activeQid = await buildVitRefsFromMap(
+            activeVitRefsByItem,
+            false,
+            undefined,
+            effTargetClasses
+          );
+        }
+        const hasClassFilter =
+          availableClassOptions.length > 0 || effTargetClasses.length > 0;
+        const res = await addVitNegativeApi(
+          backendUrl,
+          jobDetail.id,
+          currentItem.id,
+          {
+            queryId: activeQid,
+            bbox,
+            label: cleanLabel,
+            targetClasses: hasClassFilter ? effTargetClasses : undefined,
+            owlModelId,
+            threshold: visualThreshold,
+            minObjectness: visualMinObjectness,
+            nmsIou: 0.3,
+            useSamMasks: visualUseSamMasks,
+            samRefinerId: smartSamRefinerId,
+            complexity: smartComplexity,
+            includePrevious:
+              vitPoolHydratedJobId === jobDetail.id ? usePreviousRefs : undefined,
+          }
+        );
+        skipAutoSearchItemRef.current = currentItem.id;
+        setVitNegatives(res.negativeRefs ?? []);
+        if (res.queryId) {
+          setVisualQueryId(res.queryId);
+          setShowVisualOverlay(true);
+          setDismissedVisualItemIds((prev) => {
+            if (!prev.has(currentItem.id)) return prev;
+            const next = new Set(prev);
+            next.delete(currentItem.id);
+            return next;
+          });
+          setStagedVisualHitsByItem((prev) => {
+            const copy = { ...prev };
+            if (res.detections.length > 0) copy[currentItem.id] = res.detections;
+            else delete copy[currentItem.id];
+            return copy;
+          });
+          setVisualTopScore(res.topScore);
+          setVisualTopObjectness(res.topObjectness ?? null);
+        }
+        if (res.classes) setVitClassSummaries(res.classes);
+        setVisualPosCount(res.positivesCount);
+        setVisualNegCount(res.negativesCount);
+        setVisualLastLatency(res.latencySec);
+        setVisualMatchedIou(res.matchedIou ?? null);
+        setVitBankFeedback(
+          res.queryId
+            ? `Added hard negative for ${cleanLabel} (−${res.negativesCount} active · ${res.latencySec.toFixed(2)}s)`
+            : `Saved hard negative for ${cleanLabel} into ViT Reference Pool`
+        );
+        setSmartStatusMsg(
+          res.queryId
+            ? `${res.engineUsed} · −${cleanLabel} added · ${res.detections.length} match(es)`
+            : `Added hard negative (${cleanLabel}) to pool`
+        );
+        void refreshVitPoolFromBackend(jobDetail.id, owlModelId, false);
+      } catch (err) {
+        setVisualError(
+          err instanceof Error ? err.message : "Failed to add hard negative."
+        );
+        throw err;
+      } finally {
+        setVisualBusy(false);
+      }
+    },
+    [
+      activeClass,
+      activeVitRefsByItem,
+      availableClassOptions.length,
+      backendUrl,
+      buildVitRefsFromMap,
+      currentItem,
+      jobDetail,
+      owlModelId,
+      refBoxCount,
+      refreshVitPoolFromBackend,
+      selectedAiClasses,
+      smartComplexity,
+      smartSamRefinerId,
+      usePreviousRefs,
+      visualBatchProgress?.running,
+      visualMinObjectness,
+      visualQueryId,
+      visualThreshold,
+      visualUseSamMasks,
+      vitBankDirty,
+      vitPoolHydratedJobId,
+    ]
+  );
+
+  const handleRemoveOrClearNegatives = useCallback(
+    async (params: { negId?: string; clearAll?: boolean }) => {
+      if (!jobDetail || visualBatchProgress?.running) return;
+      visualSearchAbortRef.current?.abort();
+      setVisualBusy(true);
+      setVisualError(null);
+      try {
+        const hasClassFilter =
+          availableClassOptions.length > 0 || selectedAiClasses.length > 0;
+        const res = await removeVitNegativeApi(backendUrl, jobDetail.id, {
+          negId: params.negId ?? null,
+          clearAll: Boolean(params.clearAll),
+          queryId: visualQueryId || null,
+          searchItemId: currentItem?.id ?? null,
+          targetClasses: hasClassFilter ? selectedAiClasses : undefined,
+          owlModelId,
+          threshold: visualThreshold,
+          minObjectness: visualMinObjectness,
+          nmsIou: 0.3,
+          useSamMasks: visualUseSamMasks,
+          samRefinerId: smartSamRefinerId,
+          complexity: smartComplexity,
+        });
+        setVitNegatives(res.negativeRefs ?? []);
+        if (res.classes) setVitClassSummaries(res.classes);
+        setVisualPosCount(res.positivesCount);
+        setVisualNegCount(
+          res.queryId
+            ? res.negativesCount
+            : (res.negativeRefs?.length ?? 0) + prevLoadedNegCount
+        );
+        setVisualLastLatency(res.latencySec);
+        if (currentItem && res.queryId) {
+          setShowVisualOverlay(true);
+          setDismissedVisualItemIds((prev) => {
+            if (!prev.has(currentItem.id)) return prev;
+            const next = new Set(prev);
+            next.delete(currentItem.id);
+            return next;
+          });
+          setStagedVisualHitsByItem((prev) => {
+            const copy = { ...prev };
+            if (res.detections.length > 0) copy[currentItem.id] = res.detections;
+            else delete copy[currentItem.id];
+            return copy;
+          });
+          setVisualTopScore(res.topScore);
+          setVisualTopObjectness(res.topObjectness ?? null);
+        }
+        setVitBankFeedback(
+          params.clearAll
+            ? "Cleared job hard negatives from ViT Reference Pool"
+            : "Removed hard negative from ViT Reference Pool"
+        );
+        void refreshVitPoolFromBackend(jobDetail.id, owlModelId, false);
+      } catch (err) {
+        setVisualError(
+          err instanceof Error ? err.message : "Failed to remove hard negative."
+        );
+      } finally {
+        setVisualBusy(false);
+      }
+    },
+    [
+      availableClassOptions.length,
+      backendUrl,
+      currentItem,
+      jobDetail,
+      owlModelId,
+      prevLoadedNegCount,
+      refreshVitPoolFromBackend,
+      selectedAiClasses,
+      smartComplexity,
+      smartSamRefinerId,
+      visualBatchProgress?.running,
+      visualMinObjectness,
+      visualQueryId,
+      visualThreshold,
+      visualUseSamMasks,
+      vitPoolHydratedJobId,
+    ]
+  );
+
+  const handleRemoveVitNegative = useCallback(
+    (negId: string) => handleRemoveOrClearNegatives({ negId }),
+    [handleRemoveOrClearNegatives]
+  );
+
+  const handleClearVitNegatives = useCallback(
+    () => handleRemoveOrClearNegatives({ clearAll: true }),
+    [handleRemoveOrClearNegatives]
+  );
+
+  const addClassIfMissing = useCallback(
+    (name: string): string => {
+      const clean = name.trim();
+      if (!clean) return activeClass;
+      const existing = mergedClassColors.find(
+        (c) => c.name.trim().toLowerCase() === clean.toLowerCase()
+      );
+      if (existing) {
+        ensureClassSelectedInAi(existing.name);
+        return existing.name;
+      }
+      setCustomClasses((prev) => [
+        ...prev,
+        {
+          name: clean,
+          color:
+            DEFAULT_PALETTE[
+              (mergedClassColors.length + prev.length) % DEFAULT_PALETTE.length
+            ],
+        },
+      ]);
+      ensureClassSelectedInAi(clean);
+      return clean;
+    },
+    [activeClass, ensureClassSelectedInAi, mergedClassColors]
+  );
+
   const handleCommitVisualHits = useCallback(() => {
     if (!currentItem || visualHits.length === 0) return;
     const fallbackLabel = activeClass.trim() || "object";
+    const resolvedLabels = new Set<string>();
+    const preparedHits: AutoDetection[] = visualHits.map((hit, idx) => {
+      const hitLabel = hit.label?.trim() || fallbackLabel;
+      resolvedLabels.add(hitLabel);
+      const idBase =
+        useYoloHandAi || hit.id.startsWith("yhand") ? "yhand" : "owlv";
+      return {
+        ...hit,
+        id: `${idBase}-${Date.now().toString(36)}-${Math.random()
+          .toString(36)
+          .slice(2, 6)}-${idx + 1}`,
+        label: hitLabel,
+      };
+    });
+
+    resolvedLabels.forEach((lbl) => {
+      addClassIfMissing(lbl);
+    });
+
     const matchedClassLows = new Set(
-      visualHits.map((h) => (h.label?.trim() || fallbackLabel).toLowerCase())
+      Array.from(resolvedLabels, (lbl) => lbl.toLowerCase())
     );
-    const nextList =
+    const baseList =
       visualMergeMode === "replace_class"
         ? draftDetections.filter(
             (d) => !matchedClassLows.has(d.label.trim().toLowerCase())
           )
         : [...draftDetections];
 
-    let added = 0;
-    for (const hit of visualHits) {
-      const hitLabel = hit.label?.trim() || fallbackLabel;
-      const hitLow = hitLabel.toLowerCase();
-      const normalized: AutoDetection = {
-        ...hit,
-        id: `owlv-${Date.now().toString(36)}-${Math.random()
-          .toString(36)
-          .slice(2, 6)}-${added + 1}`,
-        label: hitLabel,
-      };
-      const isDup =
-        visualMergeMode !== "replace_class" &&
-        nextList.some(
-          (ex) =>
-            ex.label.trim().toLowerCase() === hitLow &&
-            boxIou1000(normalized.bbox_2d, ex.bbox_2d) >= 0.65
-        );
-      if (!isDup) {
-        nextList.push(normalized);
-        added += 1;
-      }
-    }
+    const hitsToAdd =
+      visualMergeMode === "replace_class"
+        ? preparedHits
+        : filterNonDuplicateDetections(baseList, preparedHits, 0.5);
+
+    const nextList = [...baseList, ...hitsToAdd];
+    const added = hitsToAdd.length;
     if (added > 0 || visualMergeMode === "replace_class") {
       handleDetectionsChange(nextList, true);
       if (nextList.length > 0) {
@@ -2216,9 +3172,11 @@ export function ManualAnnotatorView() {
     });
   }, [
     activeClass,
+    addClassIfMissing,
     currentItem,
     draftDetections,
     handleDetectionsChange,
+    useYoloHandAi,
     visualHits,
     visualMergeMode,
   ]);
@@ -2266,8 +3224,167 @@ export function ManualAnnotatorView() {
     setStagedVisualHitsByItem({});
   }, []);
 
+  const handleBatchOverlayStreamEvent = useCallback(
+    (evt: VisualEmbedBatchEvent, summaryPrefix = "Staged") => {
+      if (evt.type === "progress") {
+        const targetId = evt.itemId;
+        if (targetId && Array.isArray(evt.detections)) {
+          const staged = evt.detections;
+          setStagedVisualHitsByItem((prev) => {
+            const copy = { ...prev };
+            if (staged.length > 0) copy[targetId] = staged;
+            else delete copy[targetId];
+            return copy;
+          });
+          if (staged.length > 0) {
+            setDismissedVisualItemIds((prev) => {
+              if (!prev.has(targetId)) return prev;
+              const next = new Set(prev);
+              next.delete(targetId);
+              return next;
+            });
+          }
+        }
+        setVisualBatchProgress({
+          running: true,
+          done: evt.done,
+          total: evt.total,
+          totalAdded: evt.totalAdded,
+          itemsWithMatches: evt.itemsWithMatches,
+          currentFilename: evt.filename || "",
+        });
+      } else if (evt.type === "done") {
+        setVisualBatchProgress({
+          running: false,
+          done: evt.done,
+          total: evt.total,
+          totalAdded: evt.totalAdded,
+          itemsWithMatches: evt.itemsWithMatches,
+          currentFilename: "Overlay scan complete",
+        });
+        setSmartStatusMsg(
+          `${summaryPrefix} ${evt.totalAdded} overlay match(es) across ${evt.itemsWithMatches}/${evt.total} image(s) for acceptance`
+        );
+      }
+    },
+    []
+  );
+
+  const handleRunYoloHandBatch = useCallback(async () => {
+    if (!jobDetail) return;
+    if (visualBatchProgress?.running) {
+      visualBatchAbortRef.current?.abort();
+      visualBatchAbortRef.current = null;
+      setVisualBatchProgress((prev) =>
+        prev ? { ...prev, running: false } : null
+      );
+      return;
+    }
+
+    const ctrl = new AbortController();
+    visualBatchAbortRef.current = ctrl;
+    const resolvedScope: "current_batch" | "all_batches" | "item_ids" =
+      visualBatchTarget === "filtered_queue"
+        ? "item_ids"
+        : visualBatchTarget === "current_batch" && activeBatchId !== "all"
+          ? "current_batch"
+          : "all_batches";
+
+    const scopePool =
+      resolvedScope === "item_ids"
+        ? queueItems
+        : resolvedScope === "current_batch"
+          ? allItems.filter((it) => it.batchId === activeBatchId)
+          : allItems;
+    const filteredPool = vitSkipAnnotated
+      ? scopePool.filter(
+          (it) =>
+            !getEffectiveItemDetections(it.id).some(
+              (d) => d.label.trim().toLowerCase() === "hand"
+            )
+        )
+      : scopePool;
+    const expectedTotal = Math.max(1, filteredPool.length);
+
+    setShowVisualOverlay(true);
+    setVisualError(null);
+    setVisualBatchProgress({
+      running: true,
+      done: 0,
+      total: expectedTotal,
+      totalAdded: 0,
+      itemsWithMatches: 0,
+      currentFilename: "Starting YOLOv8 Hand scan...",
+    });
+
+    try {
+      await findObjectsBatchStreamApi(
+        backendUrl,
+        jobDetail.id,
+        {
+          modelId: "yolov8-hand-detect",
+          scope: resolvedScope,
+          batchId: resolvedScope === "current_batch" ? activeBatchId : null,
+          itemIds:
+            resolvedScope === "item_ids" ? queueItems.map((it) => it.id) : [],
+          confThreshold: yoloHandConf,
+          nmsIou: yoloHandNmsIou,
+          useSamMasks: visualUseSamMasks,
+          samRefinerId: smartSamRefinerId,
+          mergeMode: visualMergeMode,
+          dedupeIou: 0.5,
+          skipAnnotated: vitSkipAnnotated,
+          previewOnly: true,
+        },
+        (evt) => handleBatchOverlayStreamEvent(evt, "YOLOv8 Hand staged"),
+        ctrl.signal
+      );
+    } catch (err) {
+      if (ctrl.signal.aborted) {
+        setVisualBatchProgress((prev) =>
+          prev
+            ? { ...prev, running: false, currentFilename: "Stopped by user" }
+            : null
+        );
+        return;
+      }
+      setVisualError(
+        err instanceof Error
+          ? err.message
+          : "Batch YOLOv8 Hand scan failed."
+      );
+      setVisualBatchProgress((prev) =>
+        prev ? { ...prev, running: false } : null
+      );
+    } finally {
+      if (visualBatchAbortRef.current === ctrl) {
+        visualBatchAbortRef.current = null;
+      }
+    }
+  }, [
+    activeBatchId,
+    allItems,
+    backendUrl,
+    getEffectiveItemDetections,
+    handleBatchOverlayStreamEvent,
+    jobDetail,
+    queueItems,
+    smartSamRefinerId,
+    visualBatchProgress?.running,
+    visualBatchTarget,
+    visualMergeMode,
+    visualUseSamMasks,
+    vitSkipAnnotated,
+    yoloHandConf,
+    yoloHandNmsIou,
+  ]);
+
   const handleRunVisualBatch = useCallback(async () => {
     if (!jobDetail) return;
+    if (useYoloHandAi) {
+      await handleRunYoloHandBatch();
+      return;
+    }
     if (visualBatchProgress?.running) {
       visualBatchAbortRef.current?.abort();
       visualBatchAbortRef.current = null;
@@ -2283,7 +3400,7 @@ export function ManualAnnotatorView() {
     }
 
     let effQueryId = visualQueryId;
-    if (refBoxCount > 0 && (vitBankDirty || !effQueryId)) {
+    if ((refBoxCount > 0 || usePreviousRefs) && (vitBankDirty || !effQueryId)) {
       const synced = await ensureVitRefBankSynced(false);
       if (!synced) return;
       effQueryId = synced;
@@ -2312,16 +3429,26 @@ export function ManualAnnotatorView() {
         : resolvedScope === "current_batch"
           ? allItems.filter((it) => it.batchId === activeBatchId)
           : allItems;
-    const filteredPool = scopePool.filter(
-      (it) =>
-        !excludeSet.has(it.id) &&
-        (!vitSkipAnnotated || it.detections.length === 0)
-    );
+    const filteredPool = scopePool.filter((it) => {
+      if (excludeSet.has(it.id)) return false;
+      if (!vitSkipAnnotated) return true;
+      const dets = getEffectiveItemDetections(it.id);
+      if (dets.length === 0) return true;
+      if (selectedAiClassLowSet.size > 0) {
+        return !dets.some((d) =>
+          selectedAiClassLowSet.has(d.label.trim().toLowerCase())
+        );
+      }
+      return false;
+    });
     const expectedTotal = Math.max(1, filteredPool.length);
     const hasClassFilter =
       availableClassOptions.length > 0 || selectedAiClasses.length > 0;
     const isMultiClass =
-      refBoxCount > 0 || vitClassSummaries.length > 1 || hasClassFilter;
+      refBoxCount > 0 ||
+      prevLoadedCount > 0 ||
+      vitClassSummaries.length > 1 ||
+      hasClassFilter;
 
     setShowVisualOverlay(true);
     setVisualError(null);
@@ -2354,52 +3481,16 @@ export function ManualAnnotatorView() {
           samRefinerId: smartSamRefinerId,
           complexity: smartComplexity,
           mergeMode: visualMergeMode,
-          dedupeIou: 0.65,
+          dedupeIou: 0.5,
           skipAnnotated: vitSkipAnnotated,
           excludeItemIds,
           multiClass: isMultiClass,
           previewOnly: true,
         },
         (evt) => {
-          if (evt.type === "progress") {
-            const targetId = evt.itemId;
-            if (targetId && Array.isArray(evt.detections)) {
-              const staged = evt.detections;
-              setStagedVisualHitsByItem((prev) => {
-                const copy = { ...prev };
-                if (staged.length > 0) copy[targetId] = staged;
-                else delete copy[targetId];
-                return copy;
-              });
-              if (staged.length > 0) {
-                setDismissedVisualItemIds((prev) => {
-                  if (!prev.has(targetId)) return prev;
-                  const next = new Set(prev);
-                  next.delete(targetId);
-                  return next;
-                });
-              }
-            }
-            setVisualBatchProgress({
-              running: true,
-              done: evt.done,
-              total: evt.total,
-              totalAdded: evt.totalAdded,
-              itemsWithMatches: evt.itemsWithMatches,
-              currentFilename: evt.filename || "",
-            });
-          } else if (evt.type === "done") {
-            setVisualBatchProgress({
-              running: false,
-              done: evt.done,
-              total: evt.total,
-              totalAdded: evt.totalAdded,
-              itemsWithMatches: evt.itemsWithMatches,
-              currentFilename: "Overlay scan complete",
-            });
-            setSmartStatusMsg(
-              `Staged ${evt.totalAdded} overlay match(es) across ${evt.itemsWithMatches}/${evt.total} image(s) for acceptance`
-            );
+          handleBatchOverlayStreamEvent(evt, "Staged");
+          if (evt.type === "done") {
+            void refreshVitPoolFromBackend(jobDetail.id, owlModelId, false);
           }
         },
         ctrl.signal
@@ -2421,7 +3512,12 @@ export function ManualAnnotatorView() {
         setCanUndoVisualEx(false);
         setCanRedoVisualEx(false);
         setVitClassSummaries([]);
-        if (refBoxCount > 0) setVitBankDirty(true);
+        if (!usePreviousRefs) {
+          setPrevLoadedCount(0);
+          setPrevLoadedNegCount(0);
+          setPrevLoadedClasses([]);
+        }
+        if (refBoxCount > 0 || usePreviousRefs) setVitBankDirty(true);
       }
       setVisualError(
         err instanceof Error ? err.message : "Batch overlay scan failed."
@@ -2442,13 +3538,21 @@ export function ManualAnnotatorView() {
     availableClassOptions.length,
     backendUrl,
     ensureVitRefBankSynced,
+    getEffectiveItemDetections,
+    handleBatchOverlayStreamEvent,
+    handleRunYoloHandBatch,
     jobDetail,
     owlModelId,
+    prevLoadedCount,
     queueItems,
     refBoxCount,
+    refreshVitPoolFromBackend,
+    selectedAiClassLowSet,
     selectedAiClasses,
     smartComplexity,
     smartSamRefinerId,
+    usePreviousRefs,
+    useYoloHandAi,
     visualBatchProgress?.running,
     visualBatchTarget,
     visualMergeMode,
@@ -2609,11 +3713,18 @@ export function ManualAnnotatorView() {
       if (nextModelId === owlModelId) return;
       visualSearchAbortRef.current?.abort();
       setOwlModelId(nextModelId);
+      setUsePreviousRefs(false);
+      setPrevLoadedCount(0);
+      setPrevLoadedNegCount(0);
+      setPrevLoadedClasses([]);
       setStagedVisualHitsByItem({});
       setVisualTopScore(null);
       setVisualTopObjectness(null);
       setVisualError(null);
       setFindMessage(null);
+      if (jobDetail) {
+        void refreshVitPoolFromBackend(jobDetail.id, nextModelId, false);
+      }
       const pickedLabel =
         owlModelOptions.find((o) => o.hfModelId === nextModelId)?.shortLabel ??
         nextModelId;
@@ -2623,7 +3734,9 @@ export function ManualAnnotatorView() {
         void buildVitRefsFromMap(
           activeVitRefsByItem,
           visualScope === "same_image",
-          nextModelId
+          nextModelId,
+          undefined,
+          null
         );
       } else if (visualQueryId && currentItem && jobDetail) {
         setSmartStatusMsg(`Re-indexing query with ${pickedLabel}...`);
@@ -2640,10 +3753,42 @@ export function ManualAnnotatorView() {
       owlModelId,
       owlModelOptions,
       refBoxCount,
+      refreshVitPoolFromBackend,
       runVisualSearchCurrentItem,
       visualQueryId,
       visualScope,
     ]
+  );
+
+  const handleManualAiModelChange = useCallback(
+    (nextModel: ManualAiModelChoice) => {
+      if (nextModel === "yolov8-hand-detect") {
+        visualSearchAbortRef.current?.abort();
+        setUseYoloHandAi(true);
+        setVisualDrawMode(null);
+        setVisualError(null);
+        setVisualTopScore(null);
+        setVisualTopObjectness(null);
+        setVisualLastLatency(null);
+        setStagedVisualHitsByItem({});
+        setSmartStatusMsg("AI Detector set to YOLOv8 Hand (best.pt)");
+        return;
+      }
+      setUseYoloHandAi(false);
+      if (nextModel === owlModelId) {
+        setStagedVisualHitsByItem({});
+        setVisualError(null);
+        setSmartStatusMsg(
+          `AI Detector set to ${
+            owlModelOptions.find((o) => o.hfModelId === nextModel)
+              ?.shortLabel ?? nextModel
+          }`
+        );
+        return;
+      }
+      handleOwlModelChange(nextModel);
+    },
+    [handleOwlModelChange, owlModelId, owlModelOptions]
   );
 
   const handleRunFindObjects = async () => {
@@ -2694,31 +3839,6 @@ export function ManualAnnotatorView() {
       behavior: "smooth",
     });
   }, [activeItemId]);
-
-  const addClassIfMissing = useCallback(
-    (name: string): string => {
-      const clean = name.trim();
-      if (!clean) return activeClass;
-      const existing = mergedClassColors.find(
-        (c) => c.name.trim().toLowerCase() === clean.toLowerCase()
-      );
-      if (existing) {
-        return existing.name;
-      }
-      setCustomClasses((prev) => [
-        ...prev,
-        {
-          name: clean,
-          color:
-            DEFAULT_PALETTE[
-              (mergedClassColors.length + prev.length) % DEFAULT_PALETTE.length
-            ],
-        },
-      ]);
-      return clean;
-    },
-    [activeClass, mergedClassColors]
-  );
 
   const handleAddClass = (e: React.FormEvent) => {
     e.preventDefault();
@@ -2883,6 +4003,7 @@ export function ManualAnnotatorView() {
         workspaceSlug: workspaceSlug.trim(),
         fetchScope,
         annotationStatusFilter,
+        pullWithAnnotations,
         sourceBatchId: fetchScope === "batch" ? sourceBatchId.trim() : "",
         sourceAnnotationJobId:
           fetchScope === "annotation_job" ? sourceAnnotationJobId.trim() : "",
@@ -2952,10 +4073,21 @@ export function ManualAnnotatorView() {
   const pullDatasetFooter = (
     <div className="mt-4 space-y-3 border-t border-[#222226] pt-4">
       <p className="text-[11px] leading-relaxed text-[#A1A1AA]">
-        Downloads images directly in{" "}
-        <span className="font-mono-tech text-white">{batchSize}-image batches</span>{" "}
-        without running VLM auto-inference, so you can annotate right away using BBox,
-        Polygon, SAM 2.1, or OWL-ViT Visual Embed.
+        {pullWithAnnotations ? (
+          <>
+            Downloads images and pre-loads existing Roboflow boxes/polygons in{" "}
+            <span className="font-mono-tech text-white">{batchSize}-image batches</span>{" "}
+            directly onto the manual canvas so you can inspect, edit, or run BBox,
+            Polygon, SAM 2.1, or OWL-ViT Visual Embed.
+          </>
+        ) : (
+          <>
+            Downloads raw images in{" "}
+            <span className="font-mono-tech text-white">{batchSize}-image batches</span>{" "}
+            without running VLM auto-inference, so you can annotate right away using BBox,
+            Polygon, SAM 2.1, or OWL-ViT Visual Embed.
+          </>
+        )}
       </p>
 
       {manualFetchProgress && (
@@ -3051,6 +4183,7 @@ export function ManualAnnotatorView() {
         <RoboflowSourceCard
           kicker="01 / ROBOFLOW DATASET SOURCE"
           title="Connect Project & Pull Batches for Manual / Smart Select"
+          showPullWithAnnotationsToggle={true}
           footer={pullDatasetFooter}
         />
       </div>
@@ -3086,6 +4219,7 @@ export function ManualAnnotatorView() {
             <RoboflowSourceCard
               kicker="01 / ROBOFLOW DATASET SOURCE"
               title="Connect Project & Pull Batches for Manual / Smart Select"
+              showPullWithAnnotationsToggle={true}
               footer={pullDatasetFooter}
             />
           </div>
@@ -3571,6 +4705,14 @@ export function ManualAnnotatorView() {
               owlModelId={owlModelId}
               owlModelOptions={owlModelOptions}
               onOwlModelChange={handleOwlModelChange}
+              manualAiModel={manualAiModel}
+              onManualAiModelChange={handleManualAiModelChange}
+              yoloHandAvailable={yoloHandAvailable}
+              yoloHandNote={yoloHandNote}
+              yoloHandConf={yoloHandConf}
+              onYoloHandConfChange={setYoloHandConf}
+              yoloHandNmsIou={yoloHandNmsIou}
+              onYoloHandNmsIouChange={setYoloHandNmsIou}
               classColors={mergedClassColors}
               activeClass={activeClass}
               targetClassOptions={availableClassOptions}
@@ -3590,14 +4732,27 @@ export function ManualAnnotatorView() {
               isCurrentFramePinned={isCurrentFramePinned}
               allAnnotatedPinned={allAnnotatedPinned}
               pinnedVitFrames={pinnedVitFrames}
+              vitNegatives={activeVitNegatives}
               vitBankFeedback={vitBankFeedback}
               annotatedItemsCount={annotatedItemsCount}
+              autoTagVitRef={autoTagVitRef}
+              onAutoTagVitRefChange={setAutoTagVitRef}
+              previousClassRefs={previousClassRefs}
+              usePreviousRefs={usePreviousRefs}
+              prevLoadedCount={prevLoadedCount}
+              prevLoadedNegCount={prevLoadedNegCount}
+              prevLoadedClasses={prevLoadedClasses}
+              onLoadPreviousRefs={() => void handleLoadPreviousRefs()}
+              onUnloadPreviousRefs={() => void handleUnloadPreviousRefs()}
               onTogglePinCurrentFrame={handleTogglePinCurrentFrame}
               onUseAllAnnotatedRefs={handleUseAllAnnotatedRefs}
               onIndexVitRefs={handleIndexVitRefsNow}
               onSelectPinnedItem={(id) => void navigateToItem(id)}
               onUnpinItem={handleUnpinVitRefItem}
               onClearVitRefs={handleClearVitRefs}
+              onSelectNegativeItem={(id) => void navigateToItem(id)}
+              onRemoveNegative={(id) => void handleRemoveVitNegative(id)}
+              onClearNegatives={() => void handleClearVitNegatives()}
               visualQueryId={visualQueryId}
               visualScope={visualScope}
               onVisualScopeChange={setVisualScope}
@@ -3777,14 +4932,17 @@ export function ManualAnnotatorView() {
             visualHits={visualHits}
             showVisualOverlay={showVisualOverlay}
             visualExemplars={visualExemplars}
+            pooledNegatives={pooledNegativesForCurrent}
             visualBusy={visualBusy || vitIndexing}
             visualDrawMode={visualDrawMode}
             onExitVisualDrawMode={() => setVisualDrawMode(null)}
-            showVisualExemplars={findOpen && findMode === "vit_ref"}
+            showVisualExemplars={findOpen && findMode === "vit_ref" && !useYoloHandAi}
             vitRefDetIds={vitRefDetIdsForCurrent}
             onToggleVitRefDet={handleToggleVitRefDet}
             onVisualEmbedDragBox={handleVisualEmbedDragBox}
             onVisualEmbedClickPoint={handleVisualEmbedClickPoint}
+            onConfirmNegativeBox={handleConfirmNegativeBox}
+            onRemoveNegativeBox={(id) => void handleRemoveVitNegative(id)}
             onCommitVisualHits={handleCommitVisualHits}
             onClearVisualHits={handleClearVisualHits}
             onDismissVisualHit={handleDismissSingleVisualHit}
