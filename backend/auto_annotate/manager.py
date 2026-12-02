@@ -11,7 +11,12 @@ import config as base_config
 from auto_annotate import config as aa_config
 from auto_annotate import db as aa_db
 from auto_annotate.pytorch_engine import pytorch_engine
-from auto_annotate.schemas import AutoDetection, AutoItemRecord, AutoJobRecord
+from auto_annotate.schemas import (
+    AutoDetection,
+    AutoItemRecord,
+    AutoJobRecord,
+    ClassColorEntry,
+)
 from engines.florence_engine import florence_engine
 from engines.mlx_lora_engine import mlx_engine
 from engines.ollama_engine import ollama_engine
@@ -252,6 +257,27 @@ class AutoAnnotateManager:
                     d.polygon = None
             return detections, round(time.perf_counter() - t0, 3)
 
+        if engine == "yolo_custom":
+            florence_engine.unload()
+            detections, _ = pytorch_engine.predict_yolo_custom(
+                model_id=job.modelId,
+                image_path=item_path,
+                class_names=class_names,
+                output_mode=job.outputMode,
+                conf_threshold=job.confidenceThreshold,
+                id_prefix=f"{item_id}-det",
+            )
+            if use_sam and detections:
+                detections, _ = pytorch_engine.refine_boxes_with_sam(
+                    image_path=item_path,
+                    detections=detections,
+                    sam_refiner_id=job.samRefinerId,
+                )
+            elif job.outputMode == "bbox":
+                for d in detections:
+                    d.polygon = None
+            return detections, round(time.perf_counter() - t0, 3)
+
         if engine == "owlv2":
             florence_engine.unload()
             eff_sam_id = job.samRefinerId if use_sam else "none"
@@ -474,6 +500,21 @@ class AutoAnnotateManager:
 
         final_job = aa_db.get_job(job_id)
         if final_job:
+            palette = aa_config.DEFAULT_CLASS_COLORS
+            color_lower = {
+                c.name.strip().lower() for c in final_job.classColors if c.name.strip()
+            }
+            for it_rec in aa_db.list_items(job_id):
+                for det in it_rec.detections:
+                    cname = det.label.strip()
+                    if cname and cname.lower() not in color_lower:
+                        final_job.classColors.append(
+                            ClassColorEntry(
+                                name=cname,
+                                color=palette[len(final_job.classColors) % len(palette)],
+                            )
+                        )
+                        color_lower.add(cname.lower())
             final_job.status = "completed"
             aa_db.upsert_job(final_job)
             hydrated = aa_db.get_job(job_id)

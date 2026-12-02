@@ -88,6 +88,18 @@ PYTORCH_DETECTORS: Dict[str, Dict[str, Any]] = {
         "supports_few_shot": False,
         "description": "Dataset-agnostic open-vocabulary YOLOE segmentation/detection checkpoint.",
     },
+    "yolov8-hand-detect": {
+        "id": "yolov8-hand-detect",
+        "label": "YOLOv8 Hand Detector (Custom Fine-Tuned · best.pt)",
+        "short_label": "YOLOv8 Hand",
+        "engine": "yolo_custom",
+        "quantization": "FP16/FP32 CUDA/MPS",
+        "weight_path": WEIGHTS_DIR / "yolov8_hand_best.pt",
+        "fixed_classes": ["hand"],
+        "supports_polygon": True,
+        "supports_few_shot": False,
+        "description": "Custom fine-tuned YOLOv8 hand detection checkpoint (best.pt); pair with SAM 2.1 refiner for polygons.",
+    },
     "owlv2-base-patch16-ensemble": {
         "id": "owlv2-base-patch16-ensemble",
         "label": "OWLv2 Base Patch16 Ensemble (PyTorch · Open-Vocab)",

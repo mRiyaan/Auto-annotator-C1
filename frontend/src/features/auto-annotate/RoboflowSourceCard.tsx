@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useId, useMemo, useRef, useState } from "react";
 import { Eye, EyeOff, FolderGit2, Loader2 } from "lucide-react";
 import { useWorkbench } from "@/lib/workbench-store";
 import { inspectRoboflowProject } from "./api";
@@ -15,6 +15,7 @@ interface RoboflowSourceCardProps {
   kicker?: string;
   title?: string;
   badgeText?: string;
+  showPullWithAnnotationsToggle?: boolean;
   onInspectSuccess?: (info: RoboflowInspectResponse) => void;
   footer?: React.ReactNode;
   className?: string;
@@ -24,6 +25,7 @@ export function RoboflowSourceCard({
   kicker = "01 / ROBOFLOW DATASET SOURCE",
   title = "Connect Project & Fetch Scope",
   badgeText = "Cached for active window session",
+  showPullWithAnnotationsToggle = false,
   onInspectSuccess,
   footer,
   className = "",
@@ -42,6 +44,8 @@ export function RoboflowSourceCard({
     setFetchScope,
     annotationStatusFilter,
     setAnnotationStatusFilter,
+    pullWithAnnotations,
+    setPullWithAnnotations,
     sourceBatchId,
     setSourceBatchId,
     sourceAnnotationJobId,
@@ -59,6 +63,14 @@ export function RoboflowSourceCard({
   const [showKey, setShowKey] = useState(false);
   const [inspectLoading, setInspectLoading] = useState(false);
   const [inspectError, setInspectError] = useState<string | null>(null);
+  const pullSwitchLabelId = useId();
+  const pullSwitchDescId = useId();
+
+  const showUnannotatedPullHint =
+    pullWithAnnotations &&
+    (fetchScope === "unannotated" ||
+      ((fetchScope === "dataset" || fetchScope === "annotation_job") &&
+        annotationStatusFilter === "unannotated"));
 
   const prevEpochRef = useRef(sessionEpoch);
   useEffect(() => {
@@ -483,6 +495,69 @@ export function RoboflowSourceCard({
               />
             )}
           </label>
+        )}
+
+        {showPullWithAnnotationsToggle && (
+          <div className="sm:col-span-3 rounded-xl border border-[#26262C] bg-[#0B0B0E] px-3.5 py-2.5">
+            <div className="flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span
+                    id={pullSwitchLabelId}
+                    className="text-xs font-medium text-white"
+                  >
+                    Pull along with annotations
+                  </span>
+                  <span
+                    className={`font-mono-tech rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase ${
+                      pullWithAnnotations
+                        ? "border-[#F2853F]/50 bg-[#F2853F]/15 text-[#F2853F]"
+                        : "border-[#303035] bg-[#141416] text-[#8A8A8E]"
+                    }`}
+                  >
+                    {pullWithAnnotations ? "ON" : "OFF"}
+                  </span>
+                </div>
+                <p
+                  id={pullSwitchDescId}
+                  className="mt-0.5 text-[11px] leading-snug text-[#8A8A8E]"
+                >
+                  {pullWithAnnotations
+                    ? "Imports existing Roboflow bounding boxes and polygons into Manual Annotator so you can inspect, adjust, or remove them before running AI tools."
+                    : "Fetches raw images only (starts with an empty annotation layer)."}
+                </p>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={pullWithAnnotations}
+                aria-labelledby={pullSwitchLabelId}
+                aria-describedby={pullSwitchDescId}
+                onClick={() => setPullWithAnnotations(!pullWithAnnotations)}
+                className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#F2853F] focus-visible:ring-offset-2 focus-visible:ring-offset-[#0B0B0E] ${
+                  pullWithAnnotations
+                    ? "border-[#F2853F]/80 bg-[#F2853F]/35"
+                    : "border-[#3A3A44] bg-[#141416]"
+                }`}
+              >
+                <span
+                  className={`inline-block h-3.5 w-3.5 rounded-full transition-transform ${
+                    pullWithAnnotations
+                      ? "translate-x-[18px] bg-[#F2853F]"
+                      : "translate-x-0.5 bg-[#8A8A8E]"
+                  }`}
+                />
+              </button>
+            </div>
+
+            {showUnannotatedPullHint && (
+              <p className="mt-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-2.5 py-1.5 text-[11px] leading-snug text-amber-200">
+                Unannotated-only filters won&apos;t contain existing Roboflow labels.
+                Switch Fetch Filter to Dataset, Annotated, Batch, Annotation Job, or All
+                to import existing boxes/polygons.
+              </p>
+            )}
+          </div>
         )}
       </div>
 

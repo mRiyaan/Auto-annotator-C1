@@ -96,6 +96,7 @@ export interface AutoJobRecord {
   classColors: ClassColorEntry[];
   fetchScope: AutoFetchScope;
   annotationStatusFilter?: AutoAnnotationStatusFilter;
+  pullWithAnnotations?: boolean;
   parentJobId?: string | null;
   sourceBatchId?: string | null;
   sourceAnnotationJobId?: string | null;
@@ -176,6 +177,7 @@ export interface AutoDetectorModel {
   available: boolean;
   supportsPolygon: boolean;
   supportsFewShot: boolean;
+  fixedClasses?: string[];
   note: string;
 }
 
@@ -279,8 +281,9 @@ export interface ManualSmartSelectResponse {
 export interface ManualFindObjectsRequest {
   classes: string[];
   confThreshold: number;
+  nmsIou?: number;
   outputMode: AutoOutputMode;
-  detector: "owlv2" | "yoloe";
+  detector: "owlv2" | "yoloe" | "yolov8-hand-detect";
   owlModelId?: string;
   samRefinerId: string;
 }
@@ -289,6 +292,23 @@ export interface ManualFindObjectsResponse {
   detections: AutoDetection[];
   latencySec: number;
   engineUsed: string;
+}
+
+export type ManualAiModelChoice = OwlModelId | "yolov8-hand-detect";
+
+export interface ManualYoloBatchRequest {
+  modelId?: string;
+  scope: "current_batch" | "all_batches" | "item_ids";
+  batchId?: string | null;
+  itemIds?: string[];
+  confThreshold: number;
+  nmsIou?: number;
+  useSamMasks: boolean;
+  samRefinerId: string;
+  mergeMode: VisualEmbedMergeMode;
+  dedupeIou?: number;
+  skipAnnotated?: boolean;
+  previewOnly?: boolean;
 }
 
 export type VisualEmbedScope = "same_image" | "across_batch";

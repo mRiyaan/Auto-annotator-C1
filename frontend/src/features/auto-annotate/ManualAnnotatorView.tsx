@@ -31,6 +31,7 @@ import {
   addVitNegativeApi,
   fetchAutoJobDetail,
   fetchVitPoolStateApi,
+  findObjectsBatchStreamApi,
   findObjectsItemApi,
   loadPreviousVitRefsApi,
   patchAutoItemReview,
@@ -71,6 +72,7 @@ import type {
   AutoReviewStatus,
   ClassColorEntry,
   FindAiMode,
+  ManualAiModelChoice,
   ManualTool,
   OwlModelId,
   OwlModelOption,
@@ -78,6 +80,7 @@ import type {
   SmartSelectPoint,
   TargetClassOption,
   VisualDrawMode,
+  VisualEmbedBatchEvent,
   VisualEmbedBatchTarget,
   VisualEmbedClassSummary,
   VisualEmbedExemplarBox,
@@ -145,6 +148,80 @@ function boxIou1000(a: number[], b: number[]): number {
   return inter / Math.max(1e-6, areaA + areaB - inter);
 }
 
+/**
+ * 1-to-1 greedy matcher that suppresses duplicate same-class detections
+ * while preserving legitimately overlapping second hands (no blind IoMin).
+ */
+function filterNonDuplicateDetections(
+  existing: AutoDetection[],
+  candidates: AutoDetection[],
+  iouThreshold = 0.5
+): AutoDetection[] {
+  if (candidates.length === 0) return [];
+  if (existing.length === 0) return candidates;
+
+  const moderateIou = Math.min(0.4, iouThreshold);
+  const scoredPairs: {
+    iou: number;
+    negCenterDistRatio: number;
+    exIdx: number;
+    candIdx: number;
+  }[] = [];
+
+  for (let exIdx = 0; exIdx < existing.length; exIdx += 1) {
+    const ex = existing[exIdx];
+    const exLow = ex.label.trim().toLowerCase();
+    const a = ex.bbox_2d;
+    if (a.length !== 4) continue;
+    const cxA = (a[0] + a[2]) / 2;
+    const cyA = (a[1] + a[3]) / 2;
+    const diagA = Math.max(1, Math.hypot(a[2] - a[0], a[3] - a[1]));
+    const areaA = Math.max(1, (a[2] - a[0]) * (a[3] - a[1]));
+
+    for (let candIdx = 0; candIdx < candidates.length; candIdx += 1) {
+      const cand = candidates[candIdx];
+      if (cand.label.trim().toLowerCase() !== exLow) continue;
+      const b = cand.bbox_2d;
+      if (b.length !== 4) continue;
+      const iou = boxIou1000(b, a);
+      if (iou <= 0) continue;
+
+      const cxB = (b[0] + b[2]) / 2;
+      const cyB = (b[1] + b[3]) / 2;
+      const diagB = Math.max(1, Math.hypot(b[2] - b[0], b[3] - b[1]));
+      const areaB = Math.max(1, (b[2] - b[0]) * (b[3] - b[1]));
+      const centerDistRatio =
+        Math.hypot(cxA - cxB, cyA - cyB) / Math.max(diagA, diagB);
+      const areaRatio = Math.min(areaA, areaB) / Math.max(areaA, areaB);
+
+      const isDup =
+        iou >= iouThreshold ||
+        (iou >= moderateIou && centerDistRatio <= 0.2 && areaRatio >= 0.5);
+      if (isDup) {
+        scoredPairs.push({
+          iou,
+          negCenterDistRatio: -centerDistRatio,
+          exIdx,
+          candIdx,
+        });
+      }
+    }
+  }
+
+  scoredPairs.sort(
+    (p, q) => q.iou - p.iou || q.negCenterDistRatio - p.negCenterDistRatio
+  );
+  const matchedEx = new Set<number>();
+  const matchedCand = new Set<number>();
+  for (const pair of scoredPairs) {
+    if (matchedEx.has(pair.exIdx) || matchedCand.has(pair.candIdx)) continue;
+    matchedEx.add(pair.exIdx);
+    matchedCand.add(pair.candIdx);
+  }
+
+  return candidates.filter((_, idx) => !matchedCand.has(idx));
+}
+
 export function ManualAnnotatorView() {
   const router = useRouter();
   const searchParams = useSearchParams();
@@ -160,6 +237,7 @@ export function ManualAnnotatorView() {
     projectSlug,
     fetchScope,
     annotationStatusFilter,
+    pullWithAnnotations,
     sourceBatchId,
     sourceAnnotationJobId,
     assigneeEmail,
@@ -241,12 +319,24 @@ export function ManualAnnotatorView() {
   const [smartBusy, setSmartBusy] = useState<boolean>(false);
   const [smartStatusMsg, setSmartStatusMsg] = useState<string | null>(null);
 
-  // Find Objects with AI: ViT Reference Bank + OWLv2 Visual Embed + Text Prompts
+  // Find Objects with AI: ViT Reference Bank / YOLOv8 Hand + Text Prompts
   const [findOpen, setFindOpen] = useState<boolean>(false);
   const [findMode, setFindMode] = useState<FindAiMode>("vit_ref");
   const [owlModelId, setOwlModelId] = useState<OwlModelId>(
     () => loadSelectedOwlModelId() ?? "google/owlv2-base-patch16-ensemble"
   );
+  const [useYoloHandAi, setUseYoloHandAi] = useState<boolean>(false);
+  const manualAiModel: ManualAiModelChoice = useYoloHandAi
+    ? "yolov8-hand-detect"
+    : owlModelId;
+  const [yoloHandConf, setYoloHandConf] = useState<number>(0.25);
+  const [yoloHandNmsIou, setYoloHandNmsIou] = useState<number>(0.55);
+  const yoloHandDetector = useMemo(
+    () => models?.detectors?.find((d) => d.id === "yolov8-hand-detect") ?? null,
+    [models?.detectors]
+  );
+  const yoloHandAvailable = yoloHandDetector ? yoloHandDetector.available : true;
+  const yoloHandNote = yoloHandDetector?.note;
   const [visualDrawMode, setVisualDrawMode] = useState<VisualDrawMode>(null);
 
   useEffect(() => {
@@ -2311,11 +2401,84 @@ export function ManualAnnotatorView() {
     ]
   );
 
+  const handleDetectYoloHandCurrentImage = useCallback(async () => {
+    if (!jobDetail || !currentItem || visualBatchProgress?.running) return;
+    visualSearchAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    visualSearchAbortRef.current = ctrl;
+    setVisualBusy(true);
+    setVisualError(null);
+    setShowVisualOverlay(true);
+    setDismissedVisualItemIds((prev) => {
+      if (!prev.has(currentItem.id)) return prev;
+      const next = new Set(prev);
+      next.delete(currentItem.id);
+      return next;
+    });
+    try {
+      const res = await findObjectsItemApi(
+        backendUrl,
+        jobDetail.id,
+        currentItem.id,
+        {
+          classes: mergedClassColors.map((c) => c.name),
+          confThreshold: yoloHandConf,
+          nmsIou: yoloHandNmsIou,
+          outputMode: visualUseSamMasks ? "both" : "bbox",
+          detector: "yolov8-hand-detect",
+          samRefinerId: visualUseSamMasks ? smartSamRefinerId : "none",
+        }
+      );
+      if (ctrl.signal.aborted) return;
+      const staged =
+        visualMergeMode === "replace_class"
+          ? res.detections
+          : filterNonDuplicateDetections(draftDetections, res.detections, 0.5);
+      setStagedVisualHitsByItem((prev) => {
+        const copy = { ...prev };
+        if (staged.length > 0) copy[currentItem.id] = staged;
+        else delete copy[currentItem.id];
+        return copy;
+      });
+      const topConf = res.detections.reduce(
+        (mx, d) => Math.max(mx, d.confidence ?? 0),
+        0
+      );
+      setVisualTopScore(res.detections.length > 0 ? topConf : 0);
+      setVisualLastLatency(res.latencySec);
+      setSmartStatusMsg(
+        `YOLOv8 Hand: staged ${staged.length} box(es) in ${res.latencySec.toFixed(2)}s`
+      );
+    } catch (err) {
+      if (ctrl.signal.aborted) return;
+      setVisualError(
+        err instanceof Error ? err.message : "YOLOv8 Hand detection failed."
+      );
+    } finally {
+      if (!ctrl.signal.aborted) {
+        setVisualBusy(false);
+      }
+    }
+  }, [
+    backendUrl,
+    currentItem,
+    draftDetections,
+    jobDetail,
+    mergedClassColors,
+    smartSamRefinerId,
+    visualBatchProgress?.running,
+    visualMergeMode,
+    visualUseSamMasks,
+    yoloHandConf,
+    yoloHandNmsIou,
+  ]);
+
   // Debounced live re-search when slider thresholds / SAM mask toggle change
   useEffect(() => {
     if (
       !findOpen ||
       findMode !== "vit_ref" ||
+      useYoloHandAi ||
       !visualQueryId ||
       vitBankDirty ||
       !showVisualOverlay ||
@@ -2362,13 +2525,17 @@ export function ManualAnnotatorView() {
     ) {
       return;
     }
+    if (useYoloHandAi) {
+      void handleDetectYoloHandCurrentImage();
+      return;
+    }
     if ((refBoxCount > 0 || usePreviousRefs) && (vitBankDirty || !visualQueryId)) {
       void ensureVitRefBankSynced(true);
     } else if (visualQueryId) {
       void runVisualSearchCurrentItem(visualQueryId);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [currentItem?.id, findMode, findOpen]);
+  }, [currentItem?.id, findMode, findOpen, useYoloHandAi]);
 
   const handleResetVisualQuery = useCallback(
     async (preserveDirty = true) => {
@@ -2430,6 +2597,10 @@ export function ManualAnnotatorView() {
 
   const handleDetectCurrentImage = useCallback(async () => {
     if (!jobDetail || !currentItem) return;
+    if (useYoloHandAi) {
+      await handleDetectYoloHandCurrentImage();
+      return;
+    }
     setShowVisualOverlay(true);
     setDismissedVisualItemIds((prev) => {
       if (!prev.has(currentItem.id)) return prev;
@@ -2447,10 +2618,12 @@ export function ManualAnnotatorView() {
   }, [
     currentItem,
     ensureVitRefBankSynced,
+    handleDetectYoloHandCurrentImage,
     jobDetail,
     refBoxCount,
     runVisualSearchCurrentItem,
     usePreviousRefs,
+    useYoloHandAi,
     visualQueryId,
     vitBankDirty,
   ]);
@@ -2912,42 +3085,72 @@ export function ManualAnnotatorView() {
     [handleRemoveOrClearNegatives]
   );
 
+  const addClassIfMissing = useCallback(
+    (name: string): string => {
+      const clean = name.trim();
+      if (!clean) return activeClass;
+      const existing = mergedClassColors.find(
+        (c) => c.name.trim().toLowerCase() === clean.toLowerCase()
+      );
+      if (existing) {
+        ensureClassSelectedInAi(existing.name);
+        return existing.name;
+      }
+      setCustomClasses((prev) => [
+        ...prev,
+        {
+          name: clean,
+          color:
+            DEFAULT_PALETTE[
+              (mergedClassColors.length + prev.length) % DEFAULT_PALETTE.length
+            ],
+        },
+      ]);
+      ensureClassSelectedInAi(clean);
+      return clean;
+    },
+    [activeClass, ensureClassSelectedInAi, mergedClassColors]
+  );
+
   const handleCommitVisualHits = useCallback(() => {
     if (!currentItem || visualHits.length === 0) return;
     const fallbackLabel = activeClass.trim() || "object";
+    const resolvedLabels = new Set<string>();
+    const preparedHits: AutoDetection[] = visualHits.map((hit, idx) => {
+      const hitLabel = hit.label?.trim() || fallbackLabel;
+      resolvedLabels.add(hitLabel);
+      const idBase =
+        useYoloHandAi || hit.id.startsWith("yhand") ? "yhand" : "owlv";
+      return {
+        ...hit,
+        id: `${idBase}-${Date.now().toString(36)}-${Math.random()
+          .toString(36)
+          .slice(2, 6)}-${idx + 1}`,
+        label: hitLabel,
+      };
+    });
+
+    resolvedLabels.forEach((lbl) => {
+      addClassIfMissing(lbl);
+    });
+
     const matchedClassLows = new Set(
-      visualHits.map((h) => (h.label?.trim() || fallbackLabel).toLowerCase())
+      Array.from(resolvedLabels, (lbl) => lbl.toLowerCase())
     );
-    const nextList =
+    const baseList =
       visualMergeMode === "replace_class"
         ? draftDetections.filter(
             (d) => !matchedClassLows.has(d.label.trim().toLowerCase())
           )
         : [...draftDetections];
 
-    let added = 0;
-    for (const hit of visualHits) {
-      const hitLabel = hit.label?.trim() || fallbackLabel;
-      const hitLow = hitLabel.toLowerCase();
-      const normalized: AutoDetection = {
-        ...hit,
-        id: `owlv-${Date.now().toString(36)}-${Math.random()
-          .toString(36)
-          .slice(2, 6)}-${added + 1}`,
-        label: hitLabel,
-      };
-      const isDup =
-        visualMergeMode !== "replace_class" &&
-        nextList.some(
-          (ex) =>
-            ex.label.trim().toLowerCase() === hitLow &&
-            boxIou1000(normalized.bbox_2d, ex.bbox_2d) >= 0.65
-        );
-      if (!isDup) {
-        nextList.push(normalized);
-        added += 1;
-      }
-    }
+    const hitsToAdd =
+      visualMergeMode === "replace_class"
+        ? preparedHits
+        : filterNonDuplicateDetections(baseList, preparedHits, 0.5);
+
+    const nextList = [...baseList, ...hitsToAdd];
+    const added = hitsToAdd.length;
     if (added > 0 || visualMergeMode === "replace_class") {
       handleDetectionsChange(nextList, true);
       if (nextList.length > 0) {
@@ -2969,9 +3172,11 @@ export function ManualAnnotatorView() {
     });
   }, [
     activeClass,
+    addClassIfMissing,
     currentItem,
     draftDetections,
     handleDetectionsChange,
+    useYoloHandAi,
     visualHits,
     visualMergeMode,
   ]);
@@ -3019,8 +3224,167 @@ export function ManualAnnotatorView() {
     setStagedVisualHitsByItem({});
   }, []);
 
+  const handleBatchOverlayStreamEvent = useCallback(
+    (evt: VisualEmbedBatchEvent, summaryPrefix = "Staged") => {
+      if (evt.type === "progress") {
+        const targetId = evt.itemId;
+        if (targetId && Array.isArray(evt.detections)) {
+          const staged = evt.detections;
+          setStagedVisualHitsByItem((prev) => {
+            const copy = { ...prev };
+            if (staged.length > 0) copy[targetId] = staged;
+            else delete copy[targetId];
+            return copy;
+          });
+          if (staged.length > 0) {
+            setDismissedVisualItemIds((prev) => {
+              if (!prev.has(targetId)) return prev;
+              const next = new Set(prev);
+              next.delete(targetId);
+              return next;
+            });
+          }
+        }
+        setVisualBatchProgress({
+          running: true,
+          done: evt.done,
+          total: evt.total,
+          totalAdded: evt.totalAdded,
+          itemsWithMatches: evt.itemsWithMatches,
+          currentFilename: evt.filename || "",
+        });
+      } else if (evt.type === "done") {
+        setVisualBatchProgress({
+          running: false,
+          done: evt.done,
+          total: evt.total,
+          totalAdded: evt.totalAdded,
+          itemsWithMatches: evt.itemsWithMatches,
+          currentFilename: "Overlay scan complete",
+        });
+        setSmartStatusMsg(
+          `${summaryPrefix} ${evt.totalAdded} overlay match(es) across ${evt.itemsWithMatches}/${evt.total} image(s) for acceptance`
+        );
+      }
+    },
+    []
+  );
+
+  const handleRunYoloHandBatch = useCallback(async () => {
+    if (!jobDetail) return;
+    if (visualBatchProgress?.running) {
+      visualBatchAbortRef.current?.abort();
+      visualBatchAbortRef.current = null;
+      setVisualBatchProgress((prev) =>
+        prev ? { ...prev, running: false } : null
+      );
+      return;
+    }
+
+    const ctrl = new AbortController();
+    visualBatchAbortRef.current = ctrl;
+    const resolvedScope: "current_batch" | "all_batches" | "item_ids" =
+      visualBatchTarget === "filtered_queue"
+        ? "item_ids"
+        : visualBatchTarget === "current_batch" && activeBatchId !== "all"
+          ? "current_batch"
+          : "all_batches";
+
+    const scopePool =
+      resolvedScope === "item_ids"
+        ? queueItems
+        : resolvedScope === "current_batch"
+          ? allItems.filter((it) => it.batchId === activeBatchId)
+          : allItems;
+    const filteredPool = vitSkipAnnotated
+      ? scopePool.filter(
+          (it) =>
+            !getEffectiveItemDetections(it.id).some(
+              (d) => d.label.trim().toLowerCase() === "hand"
+            )
+        )
+      : scopePool;
+    const expectedTotal = Math.max(1, filteredPool.length);
+
+    setShowVisualOverlay(true);
+    setVisualError(null);
+    setVisualBatchProgress({
+      running: true,
+      done: 0,
+      total: expectedTotal,
+      totalAdded: 0,
+      itemsWithMatches: 0,
+      currentFilename: "Starting YOLOv8 Hand scan...",
+    });
+
+    try {
+      await findObjectsBatchStreamApi(
+        backendUrl,
+        jobDetail.id,
+        {
+          modelId: "yolov8-hand-detect",
+          scope: resolvedScope,
+          batchId: resolvedScope === "current_batch" ? activeBatchId : null,
+          itemIds:
+            resolvedScope === "item_ids" ? queueItems.map((it) => it.id) : [],
+          confThreshold: yoloHandConf,
+          nmsIou: yoloHandNmsIou,
+          useSamMasks: visualUseSamMasks,
+          samRefinerId: smartSamRefinerId,
+          mergeMode: visualMergeMode,
+          dedupeIou: 0.5,
+          skipAnnotated: vitSkipAnnotated,
+          previewOnly: true,
+        },
+        (evt) => handleBatchOverlayStreamEvent(evt, "YOLOv8 Hand staged"),
+        ctrl.signal
+      );
+    } catch (err) {
+      if (ctrl.signal.aborted) {
+        setVisualBatchProgress((prev) =>
+          prev
+            ? { ...prev, running: false, currentFilename: "Stopped by user" }
+            : null
+        );
+        return;
+      }
+      setVisualError(
+        err instanceof Error
+          ? err.message
+          : "Batch YOLOv8 Hand scan failed."
+      );
+      setVisualBatchProgress((prev) =>
+        prev ? { ...prev, running: false } : null
+      );
+    } finally {
+      if (visualBatchAbortRef.current === ctrl) {
+        visualBatchAbortRef.current = null;
+      }
+    }
+  }, [
+    activeBatchId,
+    allItems,
+    backendUrl,
+    getEffectiveItemDetections,
+    handleBatchOverlayStreamEvent,
+    jobDetail,
+    queueItems,
+    smartSamRefinerId,
+    visualBatchProgress?.running,
+    visualBatchTarget,
+    visualMergeMode,
+    visualUseSamMasks,
+    vitSkipAnnotated,
+    yoloHandConf,
+    yoloHandNmsIou,
+  ]);
+
   const handleRunVisualBatch = useCallback(async () => {
     if (!jobDetail) return;
+    if (useYoloHandAi) {
+      await handleRunYoloHandBatch();
+      return;
+    }
     if (visualBatchProgress?.running) {
       visualBatchAbortRef.current?.abort();
       visualBatchAbortRef.current = null;
@@ -3065,11 +3429,18 @@ export function ManualAnnotatorView() {
         : resolvedScope === "current_batch"
           ? allItems.filter((it) => it.batchId === activeBatchId)
           : allItems;
-    const filteredPool = scopePool.filter(
-      (it) =>
-        !excludeSet.has(it.id) &&
-        (!vitSkipAnnotated || getEffectiveItemDetections(it.id).length === 0)
-    );
+    const filteredPool = scopePool.filter((it) => {
+      if (excludeSet.has(it.id)) return false;
+      if (!vitSkipAnnotated) return true;
+      const dets = getEffectiveItemDetections(it.id);
+      if (dets.length === 0) return true;
+      if (selectedAiClassLowSet.size > 0) {
+        return !dets.some((d) =>
+          selectedAiClassLowSet.has(d.label.trim().toLowerCase())
+        );
+      }
+      return false;
+    });
     const expectedTotal = Math.max(1, filteredPool.length);
     const hasClassFilter =
       availableClassOptions.length > 0 || selectedAiClasses.length > 0;
@@ -3110,52 +3481,15 @@ export function ManualAnnotatorView() {
           samRefinerId: smartSamRefinerId,
           complexity: smartComplexity,
           mergeMode: visualMergeMode,
-          dedupeIou: 0.65,
+          dedupeIou: 0.5,
           skipAnnotated: vitSkipAnnotated,
           excludeItemIds,
           multiClass: isMultiClass,
           previewOnly: true,
         },
         (evt) => {
-          if (evt.type === "progress") {
-            const targetId = evt.itemId;
-            if (targetId && Array.isArray(evt.detections)) {
-              const staged = evt.detections;
-              setStagedVisualHitsByItem((prev) => {
-                const copy = { ...prev };
-                if (staged.length > 0) copy[targetId] = staged;
-                else delete copy[targetId];
-                return copy;
-              });
-              if (staged.length > 0) {
-                setDismissedVisualItemIds((prev) => {
-                  if (!prev.has(targetId)) return prev;
-                  const next = new Set(prev);
-                  next.delete(targetId);
-                  return next;
-                });
-              }
-            }
-            setVisualBatchProgress({
-              running: true,
-              done: evt.done,
-              total: evt.total,
-              totalAdded: evt.totalAdded,
-              itemsWithMatches: evt.itemsWithMatches,
-              currentFilename: evt.filename || "",
-            });
-          } else if (evt.type === "done") {
-            setVisualBatchProgress({
-              running: false,
-              done: evt.done,
-              total: evt.total,
-              totalAdded: evt.totalAdded,
-              itemsWithMatches: evt.itemsWithMatches,
-              currentFilename: "Overlay scan complete",
-            });
-            setSmartStatusMsg(
-              `Staged ${evt.totalAdded} overlay match(es) across ${evt.itemsWithMatches}/${evt.total} image(s) for acceptance`
-            );
+          handleBatchOverlayStreamEvent(evt, "Staged");
+          if (evt.type === "done") {
             void refreshVitPoolFromBackend(jobDetail.id, owlModelId, false);
           }
         },
@@ -3205,16 +3539,20 @@ export function ManualAnnotatorView() {
     backendUrl,
     ensureVitRefBankSynced,
     getEffectiveItemDetections,
+    handleBatchOverlayStreamEvent,
+    handleRunYoloHandBatch,
     jobDetail,
     owlModelId,
     prevLoadedCount,
     queueItems,
     refBoxCount,
     refreshVitPoolFromBackend,
+    selectedAiClassLowSet,
     selectedAiClasses,
     smartComplexity,
     smartSamRefinerId,
     usePreviousRefs,
+    useYoloHandAi,
     visualBatchProgress?.running,
     visualBatchTarget,
     visualMergeMode,
@@ -3422,6 +3760,37 @@ export function ManualAnnotatorView() {
     ]
   );
 
+  const handleManualAiModelChange = useCallback(
+    (nextModel: ManualAiModelChoice) => {
+      if (nextModel === "yolov8-hand-detect") {
+        visualSearchAbortRef.current?.abort();
+        setUseYoloHandAi(true);
+        setVisualDrawMode(null);
+        setVisualError(null);
+        setVisualTopScore(null);
+        setVisualTopObjectness(null);
+        setVisualLastLatency(null);
+        setStagedVisualHitsByItem({});
+        setSmartStatusMsg("AI Detector set to YOLOv8 Hand (best.pt)");
+        return;
+      }
+      setUseYoloHandAi(false);
+      if (nextModel === owlModelId) {
+        setStagedVisualHitsByItem({});
+        setVisualError(null);
+        setSmartStatusMsg(
+          `AI Detector set to ${
+            owlModelOptions.find((o) => o.hfModelId === nextModel)
+              ?.shortLabel ?? nextModel
+          }`
+        );
+        return;
+      }
+      handleOwlModelChange(nextModel);
+    },
+    [handleOwlModelChange, owlModelId, owlModelOptions]
+  );
+
   const handleRunFindObjects = async () => {
     if (!jobDetail || !currentItem || findBusy) return;
     setFindBusy(true);
@@ -3470,33 +3839,6 @@ export function ManualAnnotatorView() {
       behavior: "smooth",
     });
   }, [activeItemId]);
-
-  const addClassIfMissing = useCallback(
-    (name: string): string => {
-      const clean = name.trim();
-      if (!clean) return activeClass;
-      const existing = mergedClassColors.find(
-        (c) => c.name.trim().toLowerCase() === clean.toLowerCase()
-      );
-      if (existing) {
-        ensureClassSelectedInAi(existing.name);
-        return existing.name;
-      }
-      setCustomClasses((prev) => [
-        ...prev,
-        {
-          name: clean,
-          color:
-            DEFAULT_PALETTE[
-              (mergedClassColors.length + prev.length) % DEFAULT_PALETTE.length
-            ],
-        },
-      ]);
-      ensureClassSelectedInAi(clean);
-      return clean;
-    },
-    [activeClass, ensureClassSelectedInAi, mergedClassColors]
-  );
 
   const handleAddClass = (e: React.FormEvent) => {
     e.preventDefault();
@@ -3661,6 +4003,7 @@ export function ManualAnnotatorView() {
         workspaceSlug: workspaceSlug.trim(),
         fetchScope,
         annotationStatusFilter,
+        pullWithAnnotations,
         sourceBatchId: fetchScope === "batch" ? sourceBatchId.trim() : "",
         sourceAnnotationJobId:
           fetchScope === "annotation_job" ? sourceAnnotationJobId.trim() : "",
@@ -3730,10 +4073,21 @@ export function ManualAnnotatorView() {
   const pullDatasetFooter = (
     <div className="mt-4 space-y-3 border-t border-[#222226] pt-4">
       <p className="text-[11px] leading-relaxed text-[#A1A1AA]">
-        Downloads images directly in{" "}
-        <span className="font-mono-tech text-white">{batchSize}-image batches</span>{" "}
-        without running VLM auto-inference, so you can annotate right away using BBox,
-        Polygon, SAM 2.1, or OWL-ViT Visual Embed.
+        {pullWithAnnotations ? (
+          <>
+            Downloads images and pre-loads existing Roboflow boxes/polygons in{" "}
+            <span className="font-mono-tech text-white">{batchSize}-image batches</span>{" "}
+            directly onto the manual canvas so you can inspect, edit, or run BBox,
+            Polygon, SAM 2.1, or OWL-ViT Visual Embed.
+          </>
+        ) : (
+          <>
+            Downloads raw images in{" "}
+            <span className="font-mono-tech text-white">{batchSize}-image batches</span>{" "}
+            without running VLM auto-inference, so you can annotate right away using BBox,
+            Polygon, SAM 2.1, or OWL-ViT Visual Embed.
+          </>
+        )}
       </p>
 
       {manualFetchProgress && (
@@ -3829,6 +4183,7 @@ export function ManualAnnotatorView() {
         <RoboflowSourceCard
           kicker="01 / ROBOFLOW DATASET SOURCE"
           title="Connect Project & Pull Batches for Manual / Smart Select"
+          showPullWithAnnotationsToggle={true}
           footer={pullDatasetFooter}
         />
       </div>
@@ -3864,6 +4219,7 @@ export function ManualAnnotatorView() {
             <RoboflowSourceCard
               kicker="01 / ROBOFLOW DATASET SOURCE"
               title="Connect Project & Pull Batches for Manual / Smart Select"
+              showPullWithAnnotationsToggle={true}
               footer={pullDatasetFooter}
             />
           </div>
@@ -4349,6 +4705,14 @@ export function ManualAnnotatorView() {
               owlModelId={owlModelId}
               owlModelOptions={owlModelOptions}
               onOwlModelChange={handleOwlModelChange}
+              manualAiModel={manualAiModel}
+              onManualAiModelChange={handleManualAiModelChange}
+              yoloHandAvailable={yoloHandAvailable}
+              yoloHandNote={yoloHandNote}
+              yoloHandConf={yoloHandConf}
+              onYoloHandConfChange={setYoloHandConf}
+              yoloHandNmsIou={yoloHandNmsIou}
+              onYoloHandNmsIouChange={setYoloHandNmsIou}
               classColors={mergedClassColors}
               activeClass={activeClass}
               targetClassOptions={availableClassOptions}
@@ -4572,7 +4936,7 @@ export function ManualAnnotatorView() {
             visualBusy={visualBusy || vitIndexing}
             visualDrawMode={visualDrawMode}
             onExitVisualDrawMode={() => setVisualDrawMode(null)}
-            showVisualExemplars={findOpen && findMode === "vit_ref"}
+            showVisualExemplars={findOpen && findMode === "vit_ref" && !useYoloHandAi}
             vitRefDetIds={vitRefDetIdsForCurrent}
             onToggleVitRefDet={handleToggleVitRefDet}
             onVisualEmbedDragBox={handleVisualEmbedDragBox}

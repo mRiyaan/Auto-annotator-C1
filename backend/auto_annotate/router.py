@@ -3,13 +3,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import re
 import shutil
 import threading
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, AsyncGenerator, Dict, List, Optional
+from typing import Any, AsyncGenerator, Dict, List, Optional, Sequence
 
 from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
@@ -37,6 +38,7 @@ from auto_annotate.schemas import (
     ManualSmartPrepareResponse,
     ManualSmartSelectRequest,
     ManualSmartSelectResponse,
+    ManualYoloBatchRequest,
     OutputMode,
     PushAcceptedRequest,
     PushAcceptedResponse,
@@ -167,17 +169,27 @@ def list_auto_models() -> AutoModelCatalogResponse:
 
         w_path = Path(entry["weight_path"])
         available = w_path.is_file()
+        is_custom_yolo = entry.get("engine") == "yolo_custom"
         detectors.append(
             {
                 "id": mid,
                 "label": entry["label"],
                 "shortLabel": entry["short_label"],
-                "engine": "PyTorch MPS",
+                "engine": "YOLOv8 PyTorch" if is_custom_yolo else "PyTorch MPS",
                 "quantization": entry["quantization"],
                 "available": available,
                 "supportsPolygon": bool(entry.get("supports_polygon", True)),
                 "supportsFewShot": bool(entry.get("supports_few_shot", False)),
-                "note": "Ready (.pt local weight)" if available else f"Missing {w_path.name}",
+                "fixedClasses": list(entry.get("fixed_classes") or []),
+                "note": (
+                    (
+                        "Ready (.pt custom fine-tuned weight)"
+                        if is_custom_yolo
+                        else "Ready (.pt local weight)"
+                    )
+                    if available
+                    else f"Missing {w_path.name}"
+                ),
             }
         )
 
@@ -355,6 +367,34 @@ async def create_auto_job(
             for idx, cname in enumerate(custom_classes)
         ]
 
+    fixed_classes = [
+        str(c).strip()
+        for c in (detector.get("fixed_classes") or [])
+        if str(c).strip()
+    ]
+    fixed_classes_applied = False
+    if fixed_classes and had_placeholder_only and not prompt_classes_applied:
+        custom_classes = list(fixed_classes)
+        fixed_classes_applied = True
+        first_color = (
+            custom_colors[0].color
+            if custom_colors
+            else aa_config.DEFAULT_CLASS_COLORS[0]
+        )
+        custom_colors = [
+            ClassColorEntry(
+                name=cname,
+                color=(
+                    first_color
+                    if idx == 0
+                    else aa_config.DEFAULT_CLASS_COLORS[
+                        idx % len(aa_config.DEFAULT_CLASS_COLORS)
+                    ]
+                ),
+            )
+            for idx, cname in enumerate(custom_classes)
+        ]
+
     now = datetime.now(timezone.utc)
     local_now = datetime.now()
     job_id = f"aa-{local_now.strftime('%m%d-%H%M%S')}-{uuid.uuid4().hex[:4]}"
@@ -386,7 +426,12 @@ async def create_auto_job(
         pulled_colors: List[ClassColorEntry],
         pulled_project_type: str,
     ) -> None:
-        if had_placeholder_only and not prompt_classes_applied and pulled_classes:
+        if (
+            had_placeholder_only
+            and not prompt_classes_applied
+            and not fixed_classes_applied
+            and pulled_classes
+        ):
             merged_classes = list(pulled_classes)
         else:
             merged_classes = (
@@ -413,6 +458,13 @@ async def create_auto_job(
             if cname.lower() not in color_by_lower:
                 color_by_lower[cname.lower()] = ClassColorEntry(
                     name=cname, color=palette[idx % len(palette)]
+                )
+        for fc in fixed_classes:
+            fc_key = fc.lower()
+            if fc_key not in color_by_lower:
+                color_by_lower[fc_key] = ClassColorEntry(
+                    name=fc,
+                    color=palette[len(color_by_lower) % len(palette)],
                 )
 
         if not custom_classes or had_placeholder_only:
@@ -454,6 +506,7 @@ async def create_auto_job(
             classes=custom_classes,
             classColors=custom_colors,
             fetchScope="rejected_retry",
+            pullWithAnnotations=False,
             parentJobId=src_job.id,
             sourceBatchId=src_job.sourceBatchId,
             sourceAnnotationJobId=src_job.sourceAnnotationJobId,
@@ -505,6 +558,7 @@ async def create_auto_job(
         classColors=custom_colors,
         fetchScope=fetchScope,
         annotationStatusFilter=annotationStatusFilter,
+        pullWithAnnotations=False,
         sourceBatchId=sourceBatchId.strip() or None,
         sourceAnnotationJobId=sourceAnnotationJobId.strip() or None,
         assigneeEmail=assigneeEmail.strip() or None,
@@ -568,6 +622,7 @@ async def create_auto_job(
                 assignee_email=assigneeEmail.strip() or None,
                 max_images=max(0, int(maxImages)),
                 batch_size=safe_batch_size,
+                pull_annotations=False,
                 progress_cb=_on_dl,
             )
 
@@ -642,6 +697,7 @@ def create_manual_fetch_job(body: ManualFetchJobRequest) -> AutoJobRecord:
         classColors=[],
         fetchScope=body.fetchScope,
         annotationStatusFilter=body.annotationStatusFilter,
+        pullWithAnnotations=bool(body.pullWithAnnotations),
         sourceBatchId=body.sourceBatchId.strip() or None,
         sourceAnnotationJobId=body.sourceAnnotationJobId.strip() or None,
         assigneeEmail=body.assigneeEmail.strip() or None,
@@ -696,6 +752,7 @@ def create_manual_fetch_job(body: ManualFetchJobRequest) -> AutoJobRecord:
                 assignee_email=body.assigneeEmail.strip() or None,
                 max_images=safe_max,
                 batch_size=safe_batch_size,
+                pull_annotations=bool(body.pullWithAnnotations),
                 progress_cb=_on_dl,
             )
 
@@ -714,6 +771,17 @@ def create_manual_fetch_job(body: ManualFetchJobRequest) -> AutoJobRecord:
                 if pulled.get("projectType") == "instance-segmentation"
                 else "bbox"
             )
+            total_pulled = 0
+            if body.pullWithAnnotations:
+                all_pulled_dets: List[AutoDetection] = []
+                for it_dict in pulled["items"]:
+                    it_dict["inferenceStatus"] = "completed"
+                    for raw_det in it_dict.get("detections") or []:
+                        all_pulled_dets.append(AutoDetection.model_validate(raw_det))
+                total_pulled = len(all_pulled_dets)
+                _append_detection_classes_to_job(job_now, all_pulled_dets)
+                if any(d.polygon and len(d.polygon) >= 3 for d in all_pulled_dets):
+                    job_now.outputMode = "both"
             job_now.status = "completed"
             job_now.errorMessage = None
             aa_db.upsert_job(job_now)
@@ -724,7 +792,11 @@ def create_manual_fetch_job(body: ManualFetchJobRequest) -> AutoJobRecord:
                 job_id,
                 status="completed",
                 progress_pct=100,
-                stage=f"Fetched {hydrated.totalImages} images",
+                stage=(
+                    f"Fetched {hydrated.totalImages} images ({total_pulled} existing annotations)"
+                    if body.pullWithAnnotations
+                    else f"Fetched {hydrated.totalImages} images"
+                ),
                 subtext="Ready in Manual Annotator",
                 job=hydrated,
             )
@@ -1029,6 +1101,69 @@ def manual_smart_select(
     )
 
 
+def _filter_non_duplicate_detections(
+    existing: Sequence[AutoDetection],
+    candidates: Sequence[AutoDetection],
+    iou_threshold: float = 0.50,
+) -> List[AutoDetection]:
+    """Suppress duplicate same-class detections 1-to-1 by symmetric IoU without blind IoMin containment."""
+    if not candidates:
+        return []
+    if not existing:
+        return list(candidates)
+
+    scored_pairs: List[tuple[float, float, int, int]] = []
+    moderate_iou = min(0.40, iou_threshold)
+    for ex_idx, ex in enumerate(existing):
+        ex_lbl = ex.label.strip().lower()
+        a = ex.bbox_2d
+        if len(a) != 4:
+            continue
+        cx_a = (a[0] + a[2]) / 2.0
+        cy_a = (a[1] + a[3]) / 2.0
+        diag_a = max(1.0, math.hypot(a[2] - a[0], a[3] - a[1]))
+        area_a = float(max(1, (a[2] - a[0]) * (a[3] - a[1])))
+
+        for cand_idx, cand in enumerate(candidates):
+            if cand.label.strip().lower() != ex_lbl:
+                continue
+            b = cand.bbox_2d
+            if len(b) != 4:
+                continue
+            iou = pytorch_engine._box_iou_1000(b, a)
+            if iou <= 0.0:
+                continue
+            cx_b = (b[0] + b[2]) / 2.0
+            cy_b = (b[1] + b[3]) / 2.0
+            diag_b = max(1.0, math.hypot(b[2] - b[0], b[3] - b[1]))
+            area_b = float(max(1, (b[2] - b[0]) * (b[3] - b[1])))
+            center_dist_ratio = math.hypot(cx_a - cx_b, cy_a - cy_b) / max(
+                diag_a, diag_b
+            )
+            area_ratio = min(area_a, area_b) / max(area_a, area_b)
+
+            is_dup = iou >= iou_threshold or (
+                iou >= moderate_iou
+                and center_dist_ratio <= 0.20
+                and area_ratio >= 0.50
+            )
+            if is_dup:
+                scored_pairs.append((iou, -center_dist_ratio, ex_idx, cand_idx))
+
+    scored_pairs.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    matched_ex: set[int] = set()
+    matched_cand: set[int] = set()
+    for _, _, ex_idx, cand_idx in scored_pairs:
+        if ex_idx in matched_ex or cand_idx in matched_cand:
+            continue
+        matched_ex.add(ex_idx)
+        matched_cand.add(cand_idx)
+
+    return [
+        cand for cand_idx, cand in enumerate(candidates) if cand_idx not in matched_cand
+    ]
+
+
 @router.post(
     "/jobs/{job_id}/items/{item_id}/find-objects",
     response_model=ManualFindObjectsResponse,
@@ -1052,6 +1187,44 @@ def manual_find_objects(
         )
 
     classes = [c.strip() for c in body.classes if c.strip()] or list(job.classes) or ["object"]
+
+    if body.detector == "yolov8-hand-detect":
+        det_entry = aa_config.PYTORCH_DETECTORS.get("yolov8-hand-detect")
+        w_path = Path(det_entry["weight_path"]) if det_entry and det_entry.get("weight_path") else None
+        if not det_entry or det_entry.get("engine") != "yolo_custom" or not w_path or not w_path.is_file():
+            raise HTTPException(
+                status_code=400,
+                detail="YOLOv8 Hand weights (yolov8_hand_best.pt) are missing on server.",
+            )
+        dets, meta = pytorch_engine.predict_yolo_custom(
+            model_id="yolov8-hand-detect",
+            image_path=img_path,
+            class_names=classes,
+            output_mode=body.outputMode,
+            conf_threshold=body.confThreshold,
+            iou_threshold=body.nmsIou,
+            id_prefix="yhand",
+        )
+        total_lat = float(meta.get("latency_s", 0.0))
+        engine_used = "yolov8-hand-best.pt"
+        if (
+            dets
+            and body.outputMode in ("polygon", "both")
+            and body.samRefinerId
+            and body.samRefinerId != "none"
+        ):
+            dets, sam_lat = pytorch_engine.refine_boxes_with_sam(
+                image_path=img_path,
+                detections=dets,
+                sam_refiner_id=body.samRefinerId,
+            )
+            total_lat = round(total_lat + sam_lat, 3)
+            engine_used = f"yolov8-hand+{body.samRefinerId}"
+        return ManualFindObjectsResponse(
+            detections=dets,
+            latencySec=total_lat,
+            engineUsed=engine_used,
+        )
 
     if body.detector == "yoloe":
         dets, meta = pytorch_engine.predict_yoloe(
@@ -1103,6 +1276,234 @@ def manual_find_objects(
         detections=dets,
         latencySec=float(meta.get("latency_s", 0.0)),
         engineUsed=str(meta.get("engineUsed", "owlv2")),
+    )
+
+
+@router.post("/jobs/{job_id}/find-objects/batch")
+async def manual_find_objects_batch(
+    job_id: str,
+    body: ManualYoloBatchRequest,
+    request: Request,
+) -> StreamingResponse:
+    """Run custom YOLOv8 Hand (best.pt) across a batch or queue and stream overlay progress."""
+    _validate_job_id(job_id)
+    job = aa_db.get_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found.")
+
+    det_entry = aa_config.PYTORCH_DETECTORS.get(body.modelId)
+    w_path = (
+        Path(det_entry["weight_path"])
+        if det_entry and det_entry.get("weight_path")
+        else None
+    )
+    if (
+        not det_entry
+        or det_entry.get("engine") != "yolo_custom"
+        or not w_path
+        or not w_path.is_file()
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Custom YOLO detector '{body.modelId}' is unavailable or missing weights.",
+        )
+
+    if body.samRefinerId and body.samRefinerId not in aa_config.SAM_REFINERS:
+        raise HTTPException(
+            status_code=400, detail=f"Unknown SAM refiner '{body.samRefinerId}'."
+        )
+
+    fixed_classes = [
+        str(c).strip()
+        for c in (det_entry.get("fixed_classes") or [])
+        if str(c).strip()
+    ] or ["hand"]
+    target_cls_lows = {c.lower() for c in fixed_classes}
+
+    all_entries = aa_db.get_all_items_with_paths(job_id)
+    if body.scope == "current_batch" and body.batchId and body.batchId != "all":
+        target_entries = [
+            e for e in all_entries if e["item"].batchId == body.batchId
+        ]
+    elif body.scope == "item_ids":
+        wanted = set(body.itemIds)
+        target_entries = [e for e in all_entries if e["item"].id in wanted]
+    else:
+        target_entries = all_entries
+
+    if body.skipAnnotated:
+        target_entries = [
+            e
+            for e in target_entries
+            if not any(
+                d.label.strip().lower() in target_cls_lows
+                for d in e["item"].detections
+            )
+        ]
+
+    output_mode: str = "both" if body.useSamMasks else "bbox"
+
+    async def _ndjson_stream() -> AsyncGenerator[str, None]:
+        total = len(target_entries)
+        total_added = 0
+        items_with_matches = 0
+
+        for idx, entry in enumerate(target_entries, start=1):
+            if await request.is_disconnected():
+                break
+
+            item: AutoItemRecord = entry["item"]
+            img_path = Path(entry["localPath"])
+            if not img_path.is_file():
+                yield json.dumps(
+                    {
+                        "type": "progress",
+                        "done": idx,
+                        "total": total,
+                        "itemId": item.id,
+                        "filename": item.filename,
+                        "matchedCount": 0,
+                        "addedCount": 0,
+                        "totalAdded": total_added,
+                        "itemsWithMatches": items_with_matches,
+                        "detections": [],
+                        "item": None if body.previewOnly else item.model_dump(),
+                    }
+                ) + "\n"
+                continue
+
+            matches, _ = await asyncio.to_thread(
+                pytorch_engine.predict_yolo_custom,
+                model_id=body.modelId,
+                image_path=img_path,
+                class_names=job.classes,
+                output_mode=output_mode,
+                conf_threshold=body.confThreshold,
+                iou_threshold=body.nmsIou,
+                id_prefix=f"yhand-{item.id}",
+            )
+            if (
+                matches
+                and body.useSamMasks
+                and body.samRefinerId
+                and body.samRefinerId != "none"
+            ):
+                matches, _ = await asyncio.to_thread(
+                    pytorch_engine.refine_boxes_with_sam,
+                    image_path=img_path,
+                    detections=matches,
+                    sam_refiner_id=body.samRefinerId,
+                )
+
+            if body.previewOnly:
+                if body.mergeMode == "replace_class":
+                    staged_matches = list(matches)
+                else:
+                    staged_matches = _filter_non_duplicate_detections(
+                        item.detections,
+                        matches,
+                        iou_threshold=body.dedupeIou,
+                    )
+                if staged_matches:
+                    items_with_matches += 1
+                    total_added += len(staged_matches)
+                yield json.dumps(
+                    {
+                        "type": "progress",
+                        "done": idx,
+                        "total": total,
+                        "itemId": item.id,
+                        "filename": item.filename,
+                        "matchedCount": len(matches),
+                        "addedCount": len(staged_matches),
+                        "totalAdded": total_added,
+                        "itemsWithMatches": items_with_matches,
+                        "detections": [d.model_dump() for d in staged_matches],
+                        "item": None,
+                    }
+                ) + "\n"
+                continue
+
+            if matches:
+                items_with_matches += 1
+
+            if body.mergeMode == "replace_class":
+                kept_existing = [
+                    d
+                    for d in item.detections
+                    if d.label.strip().lower() not in target_cls_lows
+                ]
+                removed_cnt = len(item.detections) - len(kept_existing)
+                next_dets = [*kept_existing, *matches]
+                added_cnt = len(matches)
+                changed = added_cnt > 0 or removed_cnt > 0
+            else:
+                unique_new = _filter_non_duplicate_detections(
+                    item.detections,
+                    matches,
+                    iou_threshold=body.dedupeIou,
+                )
+                next_dets = [*item.detections, *unique_new]
+                added_cnt = len(unique_new)
+                changed = added_cnt > 0
+
+            latest_item = item
+            if changed:
+                total_added += added_cnt
+                updated = aa_db.update_item_review(
+                    job_id,
+                    item.id,
+                    review_status=item.reviewStatus,
+                    reject_reason=item.rejectReason,
+                    detections=next_dets,
+                )
+                if updated:
+                    latest_item = updated["item"]
+                    hydrated = aa_db.get_job(job_id)
+                    if hydrated:
+                        _append_detection_classes_to_job(hydrated, matches)
+                        if latest_item.reviewStatus == "accepted":
+                            all_items_now = aa_db.list_items(job_id)
+                            accepted_dir = rf_service.sync_single_item_to_disk(
+                                job=hydrated,
+                                item=latest_item,
+                                local_path=updated["localPath"],
+                                all_items=all_items_now,
+                            )
+                            hydrated.localAcceptedDir = accepted_dir
+                        aa_db.upsert_job(hydrated)
+
+            yield json.dumps(
+                {
+                    "type": "progress",
+                    "done": idx,
+                    "total": total,
+                    "itemId": latest_item.id,
+                    "filename": latest_item.filename,
+                    "matchedCount": len(matches),
+                    "addedCount": added_cnt,
+                    "totalAdded": total_added,
+                    "itemsWithMatches": items_with_matches,
+                    "item": latest_item.model_dump(),
+                }
+            ) + "\n"
+
+        final_job = None if body.previewOnly else aa_db.get_job(job_id)
+        yield json.dumps(
+            {
+                "type": "done",
+                "done": total,
+                "total": total,
+                "totalAdded": total_added,
+                "itemsWithMatches": items_with_matches,
+                "job": final_job.model_dump() if final_job else None,
+            }
+        ) + "\n"
+
+    return StreamingResponse(
+        _ndjson_stream(),
+        media_type="application/x-ndjson",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
 
 
@@ -2180,15 +2581,6 @@ async def visual_embed_search_batch(
     else:
         target_entries = all_entries
 
-    excluded_ids = set(body.excludeItemIds or [])
-    if excluded_ids or body.skipAnnotated:
-        target_entries = [
-            e
-            for e in target_entries
-            if e["item"].id not in excluded_ids
-            and (not body.skipAnnotated or len(e["item"].detections) == 0)
-        ]
-
     target_label = (body.label or "object").strip() or "object"
     target_label_low = target_label.lower()
     use_bucket_labels = body.multiClass or (body.targetClasses is not None)
@@ -2203,6 +2595,25 @@ async def visual_embed_search_batch(
         if use_bucket_labels
         else {target_label_low}
     )
+
+    excluded_ids = set(body.excludeItemIds or [])
+    if excluded_ids or body.skipAnnotated:
+        def _has_target_annotations(item_rec: AutoItemRecord) -> bool:
+            if not item_rec.detections:
+                return False
+            if not active_cls_lows:
+                return True
+            return any(
+                d.label.strip().lower() in active_cls_lows
+                for d in item_rec.detections
+            )
+
+        target_entries = [
+            e
+            for e in target_entries
+            if e["item"].id not in excluded_ids
+            and (not body.skipAnnotated or not _has_target_annotations(e["item"]))
+        ]
 
     async def _ndjson_stream() -> AsyncGenerator[str, None]:
         _promote_query_to_prev_class_refs(job, body.queryId, body.targetClasses)
@@ -2255,17 +2666,11 @@ async def visual_embed_search_batch(
                 if body.mergeMode == "replace_class":
                     staged_matches = list(matches)
                 else:
-                    staged_matches = []
-                    for cand in matches:
-                        cand_low = cand.label.strip().lower()
-                        is_dup = any(
-                            ex.label.strip().lower() == cand_low
-                            and pytorch_engine._box_iou_1000(cand.bbox_2d, ex.bbox_2d)
-                            >= body.dedupeIou
-                            for ex in item.detections
-                        )
-                        if not is_dup:
-                            staged_matches.append(cand)
+                    staged_matches = _filter_non_duplicate_detections(
+                        item.detections,
+                        matches,
+                        iou_threshold=body.dedupeIou,
+                    )
                 if staged_matches:
                     items_with_matches += 1
                     total_added += len(staged_matches)
@@ -2303,19 +2708,13 @@ async def visual_embed_search_batch(
                 added_cnt = len(matches)
                 changed = added_cnt > 0 or removed_cnt > 0
             else:
-                next_dets = list(item.detections)
-                added_cnt = 0
-                for cand in matches:
-                    cand_low = cand.label.strip().lower()
-                    is_dup = any(
-                        ex.label.strip().lower() == cand_low
-                        and pytorch_engine._box_iou_1000(cand.bbox_2d, ex.bbox_2d)
-                        >= body.dedupeIou
-                        for ex in next_dets
-                    )
-                    if not is_dup:
-                        next_dets.append(cand)
-                        added_cnt += 1
+                unique_new = _filter_non_duplicate_detections(
+                    item.detections,
+                    matches,
+                    iou_threshold=body.dedupeIou,
+                )
+                next_dets = [*item.detections, *unique_new]
+                added_cnt = len(unique_new)
                 changed = added_cnt > 0
 
             latest_item = item

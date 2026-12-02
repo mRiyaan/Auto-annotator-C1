@@ -96,6 +96,7 @@ class AutoJobRecord(BaseModel):
     classColors: List[ClassColorEntry] = Field(default_factory=list)
     fetchScope: FetchScope = "unannotated"
     annotationStatusFilter: AnnotationStatusFilter = "all"
+    pullWithAnnotations: bool = False
     parentJobId: Optional[str] = None
     sourceBatchId: Optional[str] = None
     sourceAnnotationJobId: Optional[str] = None
@@ -228,8 +229,9 @@ class ManualSmartSelectResponse(BaseModel):
 class ManualFindObjectsRequest(BaseModel):
     classes: List[str] = Field(default_factory=list)
     confThreshold: float = 0.20
+    nmsIou: float = Field(default=0.55, ge=0.1, le=0.95)
     outputMode: OutputMode = "bbox"
-    detector: Literal["owlv2", "yoloe"] = "owlv2"
+    detector: Literal["owlv2", "yoloe", "yolov8-hand-detect"] = "owlv2"
     owlModelId: Optional[str] = None
     samRefinerId: str = "sam2.1-s"
 
@@ -238,6 +240,21 @@ class ManualFindObjectsResponse(BaseModel):
     detections: List[AutoDetection] = Field(default_factory=list)
     latencySec: float = 0.0
     engineUsed: str = "owlv2"
+
+
+class ManualYoloBatchRequest(BaseModel):
+    modelId: str = "yolov8-hand-detect"
+    scope: Literal["current_batch", "all_batches", "item_ids"] = "current_batch"
+    batchId: Optional[str] = None
+    itemIds: List[str] = Field(default_factory=list)
+    confThreshold: float = Field(default=0.25, ge=0.01, le=0.99)
+    nmsIou: float = Field(default=0.55, ge=0.1, le=0.95)
+    useSamMasks: bool = False
+    samRefinerId: str = "sam2.1-s"
+    mergeMode: Literal["append", "replace_class"] = "append"
+    dedupeIou: float = Field(default=0.50, ge=0.1, le=0.95)
+    skipAnnotated: bool = False
+    previewOnly: bool = True
 
 
 class VisualEmbedAddRequest(BaseModel):
@@ -509,6 +526,7 @@ class ManualFetchJobRequest(BaseModel):
     workspaceSlug: str = ""
     fetchScope: FetchScope = "unannotated"
     annotationStatusFilter: AnnotationStatusFilter = "all"
+    pullWithAnnotations: bool = False
     sourceBatchId: str = ""
     sourceAnnotationJobId: str = ""
     assigneeEmail: str = ""
