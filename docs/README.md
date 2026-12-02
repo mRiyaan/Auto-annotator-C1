@@ -14,6 +14,7 @@ Welcome to the documentation for **Control One — Auto-Annotator & VLM Evaluati
 | **[04 — Manual Annotator & Smart Select](./04-manual-annotator-and-smart-select.md)** | `/annotate` — dataset fetch inside annotator, BBox/Polygon drawing, keyboard shortcuts, hover-preview SAM 2.1 Smart Select, session caching. |
 | **[05 — ViT Reference Bank & Target Class AI Find](./05-vit-reference-bank-and-ai-find.md)** | **Find Objects with AI** (`ViT Ref`, `OWL Text`, `YOLOE`), OWLv2 Base vs Large backbones, **Target Classes** 1-or-multi-class indexing & search, staged overlay preview/accept/reject workflow. |
 | **[06 — Model Weights & Cloud Transfer](./06-model-weights-and-transfer.md)** | Exact inventory of the **4 weights pushed to GitHub (`< 100 MB`)** vs **15 unpushed weights**, NVIDIA compatibility matrix, and Google Cloud Storage (`gcloud storage`) zip/transfer commands. |
+| **[07 — CV-Engineer Agent](./07-claude-code-agent.md)** | `/agent` page: headless **Claude Code** sessions drive auto-annotate, review and Roboflow push through `cv` tools, with human approvals, per-project memory and skills. |
 
 ---
 

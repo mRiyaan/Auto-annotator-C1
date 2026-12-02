@@ -28,6 +28,9 @@ regex>=2024.0.0
 timm>=1.0.0
 einops>=0.8.0
 
+# Claude Code agent backend (headless Claude Code sessions)
+claude-agent-sdk>=0.2.189
+
 # Apple Silicon MLX runtime (automatically skipped on Linux/Windows/NVIDIA)
 mlx>=0.32.4; sys_platform == "darwin" and platform_machine == "arm64"
 mlx-vlm>=0.7.12; sys_platform == "darwin" and platform_machine == "arm64"

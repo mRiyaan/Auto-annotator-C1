@@ -136,10 +136,21 @@ function boxIou1000(a: number[], b: number[]): number {
   return inter / Math.max(1e-6, areaA + areaB - inter);
 }
 
-export function ManualAnnotatorView() {
+interface ManualAnnotatorViewProps {
+  /** Route this editor lives on; used when the job selection updates the URL. */
+  basePath?: string;
+  /** Embedded in the Verify page: hides Roboflow pulling and labels the back link "Grid". */
+  embeddedInVerify?: boolean;
+}
+
+export function ManualAnnotatorView({
+  basePath = "/annotate",
+  embeddedInVerify = false,
+}: ManualAnnotatorViewProps = {}) {
   const router = useRouter();
   const searchParams = useSearchParams();
   const queryJobId = searchParams.get("job");
+  const queryItemId = searchParams.get("item");
   const queryFilter = searchParams.get("filter");
   const queryBatch = searchParams.get("batch");
   const queryReason = searchParams.get("reason");
@@ -444,6 +455,16 @@ export function ManualAnnotatorView() {
     () => queueItems.findIndex((it) => it.id === activeItemId),
     [activeItemId, queueItems]
   );
+
+  // Deep link from Verify (`?item=`): open that frame once the queue is loaded.
+  const appliedItemRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!queryItemId || appliedItemRef.current === queryItemId) return;
+    if (queueItems.some((it) => it.id === queryItemId)) {
+      appliedItemRef.current = queryItemId;
+      setActiveItemId(queryItemId);
+    }
+  }, [queryItemId, queueItems]);
 
   const currentItem = useMemo(
     () => (currentIndex >= 0 ? queueItems[currentIndex] : null),
@@ -2871,7 +2892,7 @@ export function ManualAnnotatorView() {
       setFetchModalOpen(false);
       setManualFetchBusy(false);
       setManualFetchProgress(null);
-      router.replace(`/annotate?job=${encodeURIComponent(loadedJob.id)}&filter=all`);
+      router.replace(`${basePath}?job=${encodeURIComponent(loadedJob.id)}&filter=all`);
       await refreshJobs();
       await loadJob(loadedJob.id);
     };
@@ -3022,7 +3043,7 @@ export function ManualAnnotatorView() {
     setActiveItemId("");
     setCustomClasses([]);
     setFindClassesText("");
-    router.replace(`/annotate?job=${encodeURIComponent(newJobId)}`);
+    router.replace(`${basePath}?job=${encodeURIComponent(newJobId)}`);
   };
 
   if (!jobs.length && !jobDetail) {
@@ -3100,7 +3121,7 @@ export function ManualAnnotatorView() {
             className="inline-flex items-center gap-1.5 rounded-lg border border-[#303035] bg-[#141416] px-2.5 py-1.5 text-xs font-medium text-[#A1A1AA] hover:border-white/30 hover:text-white"
           >
             <ArrowLeft className="h-3.5 w-3.5" />
-            Verify
+            {embeddedInVerify ? "Grid review" : "Verify"}
           </Link>
 
           <select
@@ -3150,6 +3171,7 @@ export function ManualAnnotatorView() {
             </select>
           )}
 
+          {!embeddedInVerify && (
           <button
             type="button"
             onClick={() => {
@@ -3161,6 +3183,7 @@ export function ManualAnnotatorView() {
             <FolderGit2 className="h-3.5 w-3.5" />
             Pull Dataset
           </button>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
