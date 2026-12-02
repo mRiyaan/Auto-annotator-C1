@@ -33,14 +33,15 @@ Ollama manages its own deduplicated content-addressed blob store (`~/.ollama/mod
 
 ---
 
-## 2. Already Bundled in GitHub (No Extra Download Needed — **4 Files `< 100 MB`**)
+## 2. Already Bundled in GitHub (No Extra Download Needed — **5 Files `< 100 MB`**)
 
-Cloning `https://github.com/mRiyaan/Auto-annotator-C1.git` already includes these **4** PyTorch weights under `<repo-root>/backend/auto_annotate/weights/`:
+Cloning `https://github.com/mRiyaan/Auto-annotator-C1.git` already includes these **5** PyTorch weights under `<repo-root>/backend/auto_annotate/weights/`:
 
 1. `yoloe-26s-seg.pt` (`31,072,171` B · 29.6 MiB)
-2. `mobile_sam.pt` (`40,728,226` B · 38.8 MiB)
-3. `sam2.1_t.pt` (`78,105,722` B · 74.5 MiB)
-4. `sam2.1_s.pt` (`92,319,866` B · 88.0 MiB)
+2. `yolov8_hand_best.pt` (`22,520,995` B · 21.5 MiB)
+3. `mobile_sam.pt` (`40,728,226` B · 38.8 MiB)
+4. `sam2.1_t.pt` (`78,105,722` B · 74.5 MiB)
+5. `sam2.1_s.pt` (`92,319,866` B · 88.0 MiB)
 
 ---
 
