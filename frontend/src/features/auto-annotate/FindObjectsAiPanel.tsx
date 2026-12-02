@@ -24,6 +24,7 @@ import type {
   AutoOutputMode,
   ClassColorEntry,
   FindAiMode,
+  ManualAiModelChoice,
   OwlModelId,
   OwlModelOption,
   PinnedVitFrameSummary,
@@ -54,6 +55,14 @@ interface FindObjectsAiPanelProps {
   owlModelId: OwlModelId;
   owlModelOptions: OwlModelOption[];
   onOwlModelChange: (modelId: OwlModelId) => void;
+  manualAiModel: ManualAiModelChoice;
+  onManualAiModelChange: (model: ManualAiModelChoice) => void;
+  yoloHandAvailable: boolean;
+  yoloHandNote?: string;
+  yoloHandConf: number;
+  onYoloHandConfChange: (val: number) => void;
+  yoloHandNmsIou: number;
+  onYoloHandNmsIouChange: (val: number) => void;
   classColors: ClassColorEntry[];
   activeClass: string;
   targetClassOptions: TargetClassOption[];
@@ -183,6 +192,14 @@ export function FindObjectsAiPanel({
   owlModelId,
   owlModelOptions,
   onOwlModelChange,
+  manualAiModel,
+  onManualAiModelChange,
+  yoloHandAvailable,
+  yoloHandNote,
+  yoloHandConf,
+  onYoloHandConfChange,
+  yoloHandNmsIou,
+  onYoloHandNmsIouChange,
   classColors,
   activeClass,
   targetClassOptions,
@@ -358,6 +375,8 @@ export function FindObjectsAiPanel({
     (compatiblePrevRefs.length > 0 &&
       (refBoxCount === 0 || compatiblePrevRefs.some((p) => !p.isSameJob)));
 
+  const isYoloHand = manualAiModel === "yolov8-hand-detect";
+
   const hasQueryOrRefs =
     refBoxCount > 0 || prevLoadedCount > 0 || Boolean(visualQueryId);
 
@@ -387,11 +406,11 @@ export function FindObjectsAiPanel({
 
       {findOpen && (
         <div className="c1-inset mt-2.5 space-y-2.5 p-2.5">
-          {/* 3 AI Engines: ViT Ref | OWL Text | YOLOE */}
+          {/* 3 AI Engines: ViT / YOLO | OWL Text | YOLOE */}
           <div className="grid grid-cols-3 rounded-lg border border-[#303035] bg-[#0A0A0C] p-0.5 text-[10px]">
             {(
               [
-                { id: "vit_ref", label: "ViT Ref" },
+                { id: "vit_ref", label: "ViT / YOLO" },
                 { id: "owl_text", label: "OWL Text" },
                 { id: "yoloe", label: "YOLOE" },
               ] as const
@@ -411,7 +430,76 @@ export function FindObjectsAiPanel({
             ))}
           </div>
 
-          {findMode !== "yoloe" && owlModelOptions.length > 0 && (() => {
+          {findMode === "vit_ref" && (() => {
+            const activeOwl =
+              owlModelOptions.find((o) => o.hfModelId === owlModelId) ??
+              owlModelOptions[0];
+            return (
+              <div className="rounded-lg border border-[#26262A] bg-[#0B0B0D] p-2 space-y-1">
+                <div className="flex items-center justify-between gap-1">
+                  <span className="font-mono-tech text-[9px] uppercase tracking-[0.12em] text-[#8A8A8E]">
+                    AI Detector Model
+                  </span>
+                  {isYoloHand ? (
+                    <span
+                      className={`font-mono-tech text-[9px] ${
+                        yoloHandAvailable ? "text-emerald-300" : "text-rose-300"
+                      }`}
+                    >
+                      {yoloHandAvailable ? "Ready (.pt)" : "Missing .pt"}
+                    </span>
+                  ) : (
+                    activeOwl && (
+                      <span
+                        className={`font-mono-tech text-[9px] ${
+                          activeOwl.cached ? "text-emerald-300" : "text-amber-300"
+                        }`}
+                      >
+                        {activeOwl.cached ? "Cached" : activeOwl.approxSize}
+                      </span>
+                    )
+                  )}
+                </div>
+                <select
+                  value={manualAiModel}
+                  disabled={
+                    vitIndexing ||
+                    visualBusy ||
+                    findBusy ||
+                    Boolean(visualBatchProgress?.running)
+                  }
+                  onChange={(e) =>
+                    onManualAiModelChange(e.target.value as ManualAiModelChoice)
+                  }
+                  aria-label="Select AI detector model"
+                  className="w-full rounded-md border border-[#303035] bg-[#0A0A0C] px-2 py-1 text-[11px] text-white focus:border-[#F2853F] focus:outline-none disabled:opacity-45"
+                >
+                  <optgroup label="OWL-ViT + SAM (Visual Reference)">
+                    {owlModelOptions.map((opt) => (
+                      <option key={opt.hfModelId} value={opt.hfModelId}>
+                        OWL-ViT + SAM · {opt.shortLabel}
+                      </option>
+                    ))}
+                  </optgroup>
+                  <optgroup label="Custom Fine-Tuned YOLO (Hand)">
+                    <option value="yolov8-hand-detect" disabled={!yoloHandAvailable}>
+                      YOLOv8 Hand (Custom best.pt · hand)
+                      {!yoloHandAvailable ? " — missing weights" : ""}
+                    </option>
+                  </optgroup>
+                </select>
+                <p className="text-[9px] leading-snug text-[#8A8A8E]">
+                  {isYoloHand
+                    ? yoloHandAvailable
+                      ? "Custom fine-tuned YOLOv8 hand detector (best.pt) — runs on single frame or entire batch without visual references; optional SAM 2.1 masks."
+                      : yoloHandNote || "Custom YOLOv8 hand weights (yolov8_hand_best.pt) not found on backend."
+                    : activeOwl?.description}
+                </p>
+              </div>
+            );
+          })()}
+
+          {findMode === "owl_text" && owlModelOptions.length > 0 && (() => {
             const activeOwl =
               owlModelOptions.find((o) => o.hfModelId === owlModelId) ??
               owlModelOptions[0];
@@ -456,6 +544,8 @@ export function FindObjectsAiPanel({
 
           {findMode === "vit_ref" ? (
             <div className="space-y-2.5">
+              {!isYoloHand && (
+                <>
               {/* Target Classes Filter (1 or Multiple Classes) */}
               {targetClassOptions.length > 0 && (
                 <div className="rounded-lg border border-[#26262A] bg-[#0B0B0D] p-2 space-y-1.5">
@@ -1106,6 +1196,17 @@ export function FindObjectsAiPanel({
                   </span>
                 </div>
               </div>
+                </>
+              )}
+
+              {isYoloHand && (
+                <div className="flex flex-wrap items-center justify-between gap-1 rounded-lg border border-[#26262A] bg-[#0B0B0D] px-2.5 py-1.5 font-mono-tech text-[10px]">
+                  <span className="text-[#D4D4D8]">
+                    Target: <span className="font-semibold text-[#F2853F]">hand</span>
+                  </span>
+                  <span className="text-[#8A8A8E]">best.pt · Zero-Ref</span>
+                </div>
+              )}
 
               {/* Search Scope: Same Image vs Across Batch */}
               <div>
@@ -1139,45 +1240,92 @@ export function FindObjectsAiPanel({
               </div>
 
               {/* Sliders */}
-              <label className="block text-[11px] text-[#A1A1AA]">
-                <span className="flex items-center justify-between">
-                  <span>Threshold</span>
-                  <span className="font-mono-tech font-semibold text-white">
-                    {visualThreshold.toFixed(2)}
-                  </span>
-                </span>
-                <input
-                  type="range"
-                  min={0.3}
-                  max={0.98}
-                  step={0.01}
-                  value={visualThreshold}
-                  aria-label="Visual Embed Threshold"
-                  onChange={(e) => onVisualThresholdChange(Number(e.target.value))}
-                  className="mt-1 w-full accent-[#F2853F]"
-                />
-              </label>
+              {isYoloHand ? (
+                <>
+                  <label className="block text-[11px] text-[#A1A1AA]">
+                    <span className="flex items-center justify-between">
+                      <span>Confidence</span>
+                      <span className="font-mono-tech font-semibold text-white">
+                        {yoloHandConf.toFixed(2)}
+                      </span>
+                    </span>
+                    <input
+                      type="range"
+                      min={0.05}
+                      max={0.95}
+                      step={0.01}
+                      value={yoloHandConf}
+                      aria-label="YOLOv8 Hand Confidence Threshold"
+                      onChange={(e) => onYoloHandConfChange(Number(e.target.value))}
+                      className="mt-1 w-full accent-[#F2853F]"
+                    />
+                  </label>
 
-              <label className="block text-[11px] text-[#A1A1AA]">
-                <span className="flex items-center justify-between">
-                  <span>Min Objectness</span>
-                  <span className="font-mono-tech font-semibold text-white">
-                    {visualMinObjectness.toFixed(3)}
-                  </span>
-                </span>
-                <input
-                  type="range"
-                  min={0.005}
-                  max={0.5}
-                  step={0.005}
-                  value={visualMinObjectness}
-                  aria-label="Visual Embed Min Objectness"
-                  onChange={(e) =>
-                    onVisualMinObjectnessChange(Number(e.target.value))
-                  }
-                  className="mt-1 w-full accent-[#F2853F]"
-                />
-              </label>
+                  <label className="block text-[11px] text-[#A1A1AA]">
+                    <span className="flex items-center justify-between">
+                      <span>NMS IoU</span>
+                      <span className="font-mono-tech font-semibold text-white">
+                        {yoloHandNmsIou.toFixed(2)}
+                      </span>
+                    </span>
+                    <input
+                      type="range"
+                      min={0.25}
+                      max={0.85}
+                      step={0.05}
+                      value={yoloHandNmsIou}
+                      aria-label="YOLOv8 Hand NMS IoU"
+                      onChange={(e) => onYoloHandNmsIouChange(Number(e.target.value))}
+                      className="mt-1 w-full accent-[#F2853F]"
+                    />
+                    <span className="mt-0.5 block text-[9px] leading-snug text-[#8A8A8E]">
+                      Suppresses double boxes on the same hand while keeping overlapping hands.
+                    </span>
+                  </label>
+                </>
+              ) : (
+                <>
+                  <label className="block text-[11px] text-[#A1A1AA]">
+                    <span className="flex items-center justify-between">
+                      <span>Threshold</span>
+                      <span className="font-mono-tech font-semibold text-white">
+                        {visualThreshold.toFixed(2)}
+                      </span>
+                    </span>
+                    <input
+                      type="range"
+                      min={0.3}
+                      max={0.98}
+                      step={0.01}
+                      value={visualThreshold}
+                      aria-label="Visual Embed Threshold"
+                      onChange={(e) => onVisualThresholdChange(Number(e.target.value))}
+                      className="mt-1 w-full accent-[#F2853F]"
+                    />
+                  </label>
+
+                  <label className="block text-[11px] text-[#A1A1AA]">
+                    <span className="flex items-center justify-between">
+                      <span>Min Objectness</span>
+                      <span className="font-mono-tech font-semibold text-white">
+                        {visualMinObjectness.toFixed(3)}
+                      </span>
+                    </span>
+                    <input
+                      type="range"
+                      min={0.005}
+                      max={0.5}
+                      step={0.005}
+                      value={visualMinObjectness}
+                      aria-label="Visual Embed Min Objectness"
+                      onChange={(e) =>
+                        onVisualMinObjectnessChange(Number(e.target.value))
+                      }
+                      className="mt-1 w-full accent-[#F2853F]"
+                    />
+                  </label>
+                </>
+              )}
 
               {/* Overlay Visibility, SAM Mask & Auto-Search Toggles */}
               <div className="space-y-1.5 text-[11px] text-[#D4D4D8]">
@@ -1212,7 +1360,7 @@ export function FindObjectsAiPanel({
                     <select
                       value={smartSamRefinerId}
                       onChange={(e) => onSmartSamRefinerIdChange(e.target.value)}
-                      aria-label="SAM model for ViT mask refinement"
+                      aria-label="SAM model for AI mask refinement"
                       className="font-mono-tech rounded border border-[#303035] bg-[#0A0A0C] px-1.5 py-0.5 text-[10px] text-white"
                     >
                       <option value="sam2.1-s">SAM2.1-S</option>
@@ -1232,50 +1380,80 @@ export function FindObjectsAiPanel({
                       }
                       className="accent-[#F2853F]"
                     />
-                    <span>Auto-search on image switch</span>
+                    <span>
+                      {isYoloHand
+                        ? "Auto-detect hands on image switch"
+                        : "Auto-search on image switch"}
+                    </span>
                   </label>
                 )}
               </div>
 
               {/* Stats Grid */}
-              <div className="grid grid-cols-5 gap-1 rounded-lg border border-[#26262A] bg-[#0B0B0D] px-2 py-1.5 text-center font-mono-tech">
-                <div>
-                  <div className="text-[9px] text-[#8A8A8E]">Hits</div>
-                  <div className="text-[11px] font-semibold text-emerald-300">
-                    {visualHits.length}
+              {isYoloHand ? (
+                <div className="grid grid-cols-3 gap-1 rounded-lg border border-[#26262A] bg-[#0B0B0D] px-2 py-1.5 text-center font-mono-tech">
+                  <div>
+                    <div className="text-[9px] text-[#8A8A8E]">Hits</div>
+                    <div className="text-[11px] font-semibold text-emerald-300">
+                      {visualHits.length}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[9px] text-[#8A8A8E]">Top</div>
+                    <div className="text-[11px] font-semibold text-white">
+                      {visualTopScore !== null ? visualTopScore.toFixed(2) : "—"}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[9px] text-[#8A8A8E]">Sec</div>
+                    <div className="text-[11px] font-semibold text-[#D4D4D8]">
+                      {visualLastLatency !== null
+                        ? visualLastLatency.toFixed(2)
+                        : "—"}
+                    </div>
                   </div>
                 </div>
-                <div>
-                  <div className="text-[9px] text-[#8A8A8E]">Top</div>
-                  <div className="text-[11px] font-semibold text-white">
-                    {visualTopScore !== null ? visualTopScore.toFixed(2) : "—"}
+              ) : (
+                <div className="grid grid-cols-5 gap-1 rounded-lg border border-[#26262A] bg-[#0B0B0D] px-2 py-1.5 text-center font-mono-tech">
+                  <div>
+                    <div className="text-[9px] text-[#8A8A8E]">Hits</div>
+                    <div className="text-[11px] font-semibold text-emerald-300">
+                      {visualHits.length}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[9px] text-[#8A8A8E]">Top</div>
+                    <div className="text-[11px] font-semibold text-white">
+                      {visualTopScore !== null ? visualTopScore.toFixed(2) : "—"}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[9px] text-[#8A8A8E]">Ex+</div>
+                    <div className="text-[11px] font-semibold text-sky-300">
+                      {vitBankDirty && (refBoxCount > 0 || prevLoadedCount > 0)
+                        ? refBoxCount + prevLoadedCount
+                        : visualPosCount}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[9px] text-[#8A8A8E]">Neg−</div>
+                    <div className="text-[11px] font-semibold text-rose-300">
+                      {vitBankDirty ? totalEffectiveNegs : Math.max(visualNegCount, totalEffectiveNegs)}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[9px] text-[#8A8A8E]">Sec</div>
+                    <div className="text-[11px] font-semibold text-[#D4D4D8]">
+                      {visualLastLatency !== null
+                        ? visualLastLatency.toFixed(2)
+                        : "—"}
+                    </div>
                   </div>
                 </div>
-                <div>
-                  <div className="text-[9px] text-[#8A8A8E]">Ex+</div>
-                  <div className="text-[11px] font-semibold text-sky-300">
-                    {vitBankDirty && (refBoxCount > 0 || prevLoadedCount > 0)
-                      ? refBoxCount + prevLoadedCount
-                      : visualPosCount}
-                  </div>
-                </div>
-                <div>
-                  <div className="text-[9px] text-[#8A8A8E]">Neg−</div>
-                  <div className="text-[11px] font-semibold text-rose-300">
-                    {vitBankDirty ? totalEffectiveNegs : Math.max(visualNegCount, totalEffectiveNegs)}
-                  </div>
-                </div>
-                <div>
-                  <div className="text-[9px] text-[#8A8A8E]">Sec</div>
-                  <div className="text-[11px] font-semibold text-[#D4D4D8]">
-                    {visualLastLatency !== null
-                      ? visualLastLatency.toFixed(2)
-                      : "—"}
-                  </div>
-                </div>
-              </div>
+              )}
 
-              {!visualBusy &&
+              {!isYoloHand &&
+                !visualBusy &&
                 !vitIndexing &&
                 visualHits.length === 0 &&
                 visualTopScore !== null &&
@@ -1310,7 +1488,8 @@ export function FindObjectsAiPanel({
                   </div>
                 )}
 
-              {!visualBusy &&
+              {!isYoloHand &&
+                !visualBusy &&
                 !vitIndexing &&
                 visualHits.length === 0 &&
                 visualTopScore !== null &&
@@ -1365,42 +1544,62 @@ export function FindObjectsAiPanel({
                   <button
                     type="button"
                     disabled={
-                      visualBusy ||
-                      vitIndexing ||
-                      !hasQueryOrRefs ||
-                      !hasAnySelectedClass
+                      isYoloHand
+                        ? visualBusy || !yoloHandAvailable
+                        : visualBusy ||
+                          vitIndexing ||
+                          !hasQueryOrRefs ||
+                          !hasAnySelectedClass
                     }
                     onClick={onDetectCurrentImage}
                     className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-[#F2853F]/60 bg-[#F2853F]/15 px-3 py-1.5 text-xs font-medium text-white hover:bg-[#F2853F]/25 disabled:opacity-40"
                   >
-                    {visualBusy || vitIndexing ? (
+                    {visualBusy || (!isYoloHand && vitIndexing) ? (
                       <Loader2 className="h-3.5 w-3.5 animate-spin text-[#F2853F]" />
                     ) : (
                       <Sparkles className="h-3.5 w-3.5 text-[#F2853F]" />
                     )}
-                    {vitIndexing
-                      ? "Indexing ViT Refs..."
-                      : visualBusy
-                        ? "Detecting..."
-                        : "Detect on This Image"}
+                    {isYoloHand
+                      ? visualBusy
+                        ? "Detecting Hands..."
+                        : "Detect Hands on This Image"
+                      : vitIndexing
+                        ? "Indexing ViT Refs..."
+                        : visualBusy
+                          ? "Detecting..."
+                          : "Detect on This Image"}
                   </button>
 
-                  <button
-                    type="button"
-                    disabled={
-                      visualBusy ||
-                      vitIndexing ||
-                      (!visualQueryId &&
-                        visualExemplars.length === 0 &&
-                        visualRedoCount === 0 &&
-                        totalStagedOverlayItems === 0)
-                    }
-                    onClick={onResetVisualQuery}
-                    className="inline-flex w-full items-center justify-center gap-1 rounded-lg border border-[#303035] bg-[#0A0A0C] py-1 text-[11px] text-[#A1A1AA] hover:text-white disabled:opacity-40"
-                  >
-                    <RotateCcw className="h-3 w-3" />
-                    Reset Query
-                  </button>
+                  {isYoloHand ? (
+                    totalStagedOverlayItems > 0 && (
+                      <button
+                        type="button"
+                        disabled={visualBusy}
+                        onClick={onClearAllStagedOverlays}
+                        className="inline-flex w-full items-center justify-center gap-1 rounded-lg border border-rose-500/35 bg-rose-500/10 py-1 text-[11px] text-rose-200 hover:bg-rose-500/20 disabled:opacity-40"
+                      >
+                        <X className="h-3 w-3" />
+                        Clear Staged Overlays ({totalStagedOverlayItems} imgs)
+                      </button>
+                    )
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={
+                        visualBusy ||
+                        vitIndexing ||
+                        (!visualQueryId &&
+                          visualExemplars.length === 0 &&
+                          visualRedoCount === 0 &&
+                          totalStagedOverlayItems === 0)
+                      }
+                      onClick={onResetVisualQuery}
+                      className="inline-flex w-full items-center justify-center gap-1 rounded-lg border border-[#303035] bg-[#0A0A0C] py-1 text-[11px] text-[#A1A1AA] hover:text-white disabled:opacity-40"
+                    >
+                      <RotateCcw className="h-3 w-3" />
+                      Reset Query
+                    </button>
+                  )}
                 </div>
               ) : (
                 <div className="space-y-2 border-t border-[#26262A] pt-2">
@@ -1415,7 +1614,7 @@ export function FindObjectsAiPanel({
                           e.target.value as VisualEmbedBatchTarget
                         )
                       }
-                      aria-label="Batch visual search target"
+                      aria-label="Batch AI scan target"
                       className="mt-1 w-full rounded-lg border border-[#303035] bg-[#0A0A0C] px-2 py-1 text-[11px] text-white focus:border-[#F2853F] focus:outline-none"
                     >
                       <option value="current_batch">
@@ -1441,7 +1640,11 @@ export function FindObjectsAiPanel({
                       onChange={(e) => onVitSkipAnnotatedChange(e.target.checked)}
                       className="accent-[#F2853F]"
                     />
-                    <span>Skip annotated &amp; ref frames</span>
+                    <span>
+                      {isYoloHand
+                        ? 'Skip frames already having "hand"'
+                        : "Skip annotated & ref frames"}
+                    </span>
                   </label>
 
                   <label className="block">
@@ -1458,22 +1661,26 @@ export function FindObjectsAiPanel({
                       aria-label="When accepting overlay merge mode"
                       className="mt-1 w-full rounded-lg border border-[#303035] bg-[#0A0A0C] px-2 py-1 text-[11px] text-white focus:border-[#F2853F] focus:outline-none"
                     >
-                      <option value="append">Append (skip duplicates)</option>
+                      <option value="append">Append (1-to-1 dedupe)</option>
                       <option value="replace_class">
-                        {selectedAiClasses.length > 1 ||
-                        ((refBoxCount > 0 || prevLoadedCount > 0) &&
-                          displayClassChips.length > 1)
-                          ? "Replace Matched Classes"
-                          : `Replace "${
-                              displayClassChips[0]?.label ||
-                              selectedAiClasses[0] ||
-                              activeClass
-                            }"`}
+                        {isYoloHand
+                          ? 'Replace "hand"'
+                          : selectedAiClasses.length > 1 ||
+                              ((refBoxCount > 0 || prevLoadedCount > 0) &&
+                                displayClassChips.length > 1)
+                            ? "Replace Matched Classes"
+                            : `Replace "${
+                                displayClassChips[0]?.label ||
+                                selectedAiClasses[0] ||
+                                activeClass
+                              }"`}
                       </option>
                     </select>
                     {vitSkipAnnotated && (
                       <p className="mt-1 text-[10px] leading-snug text-[#8A8A8E]">
-                        Annotated &amp; ref frames are skipped in scan; applies when you accept overlays onto a frame with existing boxes.
+                        {isYoloHand
+                          ? 'Frames already containing "hand" are skipped (frames with only other classes are still scanned).'
+                          : "Matching target-class frames & refs are skipped in scan; applies when you accept overlays onto a frame with existing boxes."}
                       </p>
                     )}
                   </label>
@@ -1481,10 +1688,13 @@ export function FindObjectsAiPanel({
                   <button
                     type="button"
                     disabled={
-                      (!hasQueryOrRefs && !visualBatchProgress?.running) ||
-                      vitIndexing ||
-                      (visualBusy && !visualBatchProgress?.running) ||
-                      (!visualBatchProgress?.running && !hasAnySelectedClass)
+                      isYoloHand
+                        ? (!yoloHandAvailable && !visualBatchProgress?.running) ||
+                          (visualBusy && !visualBatchProgress?.running)
+                        : (!hasQueryOrRefs && !visualBatchProgress?.running) ||
+                          vitIndexing ||
+                          (visualBusy && !visualBatchProgress?.running) ||
+                          (!visualBatchProgress?.running && !hasAnySelectedClass)
                     }
                     onClick={onRunVisualBatch}
                     className={`inline-flex w-full items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors disabled:opacity-40 ${
@@ -1499,7 +1709,7 @@ export function FindObjectsAiPanel({
                         Stop Scan ({visualBatchProgress.done}/
                         {visualBatchProgress.total})
                       </>
-                    ) : vitIndexing ? (
+                    ) : !isYoloHand && vitIndexing ? (
                       <>
                         <Loader2 className="h-3.5 w-3.5 animate-spin" />
                         Indexing ViT Refs...
@@ -1557,7 +1767,7 @@ export function FindObjectsAiPanel({
                     nextStagedOverlayItemId && (
                       <button
                         type="button"
-                        disabled={Boolean(visualBatchProgress?.running) || vitIndexing}
+                        disabled={Boolean(visualBatchProgress?.running) || (!isYoloHand && vitIndexing)}
                         onClick={onJumpToNextStagedOverlay}
                         className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-emerald-500/45 bg-emerald-500/15 py-1.5 text-[11px] font-medium text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-40"
                       >
@@ -1570,7 +1780,7 @@ export function FindObjectsAiPanel({
                   {totalStagedOverlayItems > 0 && (
                     <button
                       type="button"
-                      disabled={Boolean(visualBatchProgress?.running) || vitIndexing}
+                      disabled={Boolean(visualBatchProgress?.running) || (!isYoloHand && vitIndexing)}
                       onClick={onClearAllStagedOverlays}
                       className="inline-flex w-full items-center justify-center gap-1 rounded-lg border border-rose-500/35 bg-rose-500/10 py-1 text-[11px] text-rose-200 hover:bg-rose-500/20 disabled:opacity-40"
                     >
@@ -1579,22 +1789,24 @@ export function FindObjectsAiPanel({
                     </button>
                   )}
 
-                  <button
-                    type="button"
-                    disabled={
-                      Boolean(visualBatchProgress?.running) ||
-                      vitIndexing ||
-                      (!visualQueryId &&
-                        visualExemplars.length === 0 &&
-                        visualRedoCount === 0 &&
-                        totalStagedOverlayItems === 0)
-                    }
-                    onClick={onResetVisualQuery}
-                    className="inline-flex w-full items-center justify-center gap-1 rounded-lg border border-[#303035] bg-[#0A0A0C] py-1 text-[11px] text-[#A1A1AA] hover:text-white disabled:opacity-40"
-                  >
-                    <RotateCcw className="h-3 w-3" />
-                    Reset Query
-                  </button>
+                  {!isYoloHand && (
+                    <button
+                      type="button"
+                      disabled={
+                        Boolean(visualBatchProgress?.running) ||
+                        vitIndexing ||
+                        (!visualQueryId &&
+                          visualExemplars.length === 0 &&
+                          visualRedoCount === 0 &&
+                          totalStagedOverlayItems === 0)
+                      }
+                      onClick={onResetVisualQuery}
+                      className="inline-flex w-full items-center justify-center gap-1 rounded-lg border border-[#303035] bg-[#0A0A0C] py-1 text-[11px] text-[#A1A1AA] hover:text-white disabled:opacity-40"
+                    >
+                      <RotateCcw className="h-3 w-3" />
+                      Reset Query
+                    </button>
+                  )}
                 </div>
               )}
 
