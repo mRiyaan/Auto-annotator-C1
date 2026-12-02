@@ -15,10 +15,11 @@ This pipeline automates dataset ingestion from Roboflow, batch inference across 
    - **Annotation Status Filter** (optional): `all`, `annotated`, `unannotated`.
    - **Assignee Email** / **Source Batch** / **Source Annotation Job** (when project metadata provides them).
    - **Max Images to Fetch** & **Verify Batch Size** (default `50` images per batch).
+   - *(Auto-Annotate always fetches raw images without importing existing Roboflow annotations so batch models annotate cleanly from scratch; use `/annotate` if you want to pull existing boxes/polygons.)*
 
 ### Step B — Detector, Mask Refiner & Schema
 - **Detectors**:
-  - **NVIDIA & Mac**: `yoloe-26s-seg`, `owlv2-base-patch16-ensemble`, `owlv2-large-patch14-ensemble`, `florence2-large`, `florence2-base`, `ollama-8b-zero-shot`.
+  - **NVIDIA & Mac**: `yolov8-hand-detect` (custom fine-tuned YOLOv8 Hand `best.pt`, fixed class `hand`), `yoloe-26s-seg`, `owlv2-base-patch16-ensemble`, `owlv2-large-patch14-ensemble`, `florence2-large`, `florence2-base`, `ollama-8b-zero-shot`.
   - **Mac Only**: `mlx-4b-*` Qwen3-VL checkpoints.
 - **SAM Polygon Refiner**: Pair any box detector with **`sam2.1-s`**, **`sam2.1-t`**, **`mobile-sam`**, or **`none`** to automatically convert 2D boxes into tight segmentation polygons when `Output Mode` is `polygon` or `both`.
 - **Target Classes & Color Palette**: Define expected class names and per-class colors.

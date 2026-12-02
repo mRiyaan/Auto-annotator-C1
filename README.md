@@ -1,6 +1,6 @@
 # Control One — Auto-Annotator & VLM Evaluation Workbench
 
-A full-stack computer vision evaluation, batch auto-annotation, verification, and interactive visual-grounding annotation workbench built with **Next.js 15**, **FastAPI**, **PyTorch (CUDA / MPS / CPU)**, **SAM 2.1**, **OWLv2**, **Florence-2**, **YOLOE-26s-seg**, **ByteTrack**, **Roboflow SDK**, and **Qwen3-VL (Ollama / MLX-VLM)**.
+A full-stack computer vision evaluation, batch auto-annotation, verification, and interactive visual-grounding annotation workbench built with **Next.js 15**, **FastAPI**, **PyTorch (CUDA / MPS / CPU)**, **SAM 2.1**, **OWLv2**, **Florence-2**, **YOLOE-26s-seg**, **YOLOv8 (Custom Hand `best.pt`)**, **ByteTrack**, **Roboflow SDK**, and **Qwen3-VL (Ollama / MLX-VLM)**.
 
 ---
 
@@ -10,14 +10,14 @@ A full-stack computer vision evaluation, batch auto-annotation, verification, an
    - Single-image and two-stage video event evaluation across **Qwen3-VL**, **Florence-2**, and **Ollama**.
    - Supports **Zero-Shot** and **Few-Shot** visual prompting, normalized `0..1000` bounding boxes, polygons, ByteTrack post-event video tracking, and FFmpeg H.264 video rendering.
 2. **Roboflow Auto-Annotate Pipeline (`/auto-annotate`, `/verify`)**
-   - Connects directly to Roboflow projects via Private API Key and fetches unannotated, annotated, batch-scoped, annotation-job, or assignee-filtered datasets in structured batches (default 50 images/batch).
-   - Runs **OWLv2**, **YOLOE-26s-seg**, **Florence-2**, or **Qwen3-VL** paired with optional **SAM 2.1 / MobileSAM** polygon refinement and streams live progress over SSE.
+   - Connects directly to Roboflow projects via Private API Key and fetches unannotated, annotated, batch-scoped, annotation-job, or assignee-filtered datasets in structured batches (default 50 images/batch), always annotating cleanly from scratch.
+   - Runs **YOLOv8 Hand (`best.pt`)**, **OWLv2**, **YOLOE-26s-seg**, **Florence-2**, or **Qwen3-VL** paired with optional **SAM 2.1 / MobileSAM** polygon refinement and streams live progress over SSE.
    - Provides a batch **Verify Queue** with Lightbox inspection, batch approval (`Accept All`, `Null`, `Reject` with reason tracking), rejected-batch retry, local YOLO/COCO/JSON ZIP export, and direct push back to Roboflow.
-3. **Manual Annotator, Smart Select & ViT Reference Bank (`/annotate`)**
-   - Built-in Roboflow fetch panel + persistent per-session caching (`sessionStorage` with boot-ID invalidation).
+3. **Manual Annotator, Smart Select & ViT / YOLOv8 AI Grounding (`/annotate`)**
+   - Built-in Roboflow fetch panel with a Manual-Annotator-only **Pull along with annotations** switch (imports existing Roboflow JSON, YOLO, or COCO boxes & polygons) + persistent per-session caching (`sessionStorage` with boot-ID invalidation).
    - Canvas editor supporting `BBox`, `Polygon`, `Drag`, interactive **SAM 2.1 Smart Select** (hover preview + multi-point), Undo/Redo, and per-class palette controls.
    - **Find Objects with AI**:
-     - **ViT Ref**: Pin annotated boxes/frames or draw canvas positive/negative exemplars to search via cached **OWLv2 Base P16** (`768-d`) or **OWLv2 Large P14** (`1024-d`) patch embeddings, with **Target Classes** filtering (single-class `Only` or multi-class indexing & batch scan), non-destructive green **Overlay Preview** acceptance (`Enter` / `Esc`), and `Append` / `Replace Matched Classes` merge modes.
+     - **ViT / YOLO**: Switch via the **AI Detector Model** dropdown between **OWL-ViT + SAM** (**OWLv2 Base P16** `768-d` / **OWLv2 Large P14** `1024-d`) and **YOLOv8 Hand (Custom `best.pt` · `hand`)**. Includes SQLite-backed **ViT Reference Pool** persistence, 1-slot **Load Previous** checkpoint across jobs, hard-negative confirmation popup, **Target Classes** filtering, adjustable Confidence & NMS IoU, non-destructive green **Overlay Preview** acceptance (`Enter` / `Esc`), target-class-aware `skipAnnotated`, and overlap-safe 1-to-1 deduplication (preserving valid overlapping hands).
      - **OWL Text** & **YOLOE**: Open-vocabulary single-image detection with clickable **Target Classes** pills synced to prompt input.
 
 ---
@@ -108,5 +108,5 @@ Open **http://127.0.0.1:3000** in your browser. System prerequisites: **Python 3
   - [02 — Evaluation Workbench (`/analyze`, `/logs`, `/results`)](./docs/02-evaluation-workbench.md)
   - [03 — Auto-Annotate & Verify Queue (`/auto-annotate`, `/verify`)](./docs/03-auto-annotate-pipeline.md)
   - [04 — Manual Annotator & Smart Select (`/annotate`)](./docs/04-manual-annotator-and-smart-select.md)
-  - [05 — ViT Reference Bank, Target Classes & AI Find](./docs/05-vit-reference-bank-and-ai-find.md)
+  - [05 — ViT Reference Bank, YOLOv8 Hand & AI Find](./docs/05-vit-reference-bank-and-ai-find.md)
   - [06 — Model Weights Inventory & Google Cloud Transfer](./docs/06-model-weights-and-transfer.md)

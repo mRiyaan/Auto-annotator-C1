@@ -4,16 +4,17 @@ GitHub enforces a strict **100 MiB per-file limit**. To keep the repository clea
 
 ---
 
-## 1. Weights Pushed to GitHub (`< 100 MB`) — **4 Files (~231.0 MiB)**
+## 1. Weights Pushed to GitHub (`< 100 MB`) — **5 Files (~252.5 MiB)**
 
-Committed on branch `feat/model-weights-under-100mb` and merged into `main`:
+Committed on branches `feat/model-weights-under-100mb` and `feat/yolov8-hand-and-ui-upgrade`, and merged into `main`:
 
 | # | Workspace Path | Size (Bytes) | Human Size | Runtime Use | NVIDIA CUDA Compatible? |
 |---|---|---:|---:|---|---|
 | 1 | `backend/auto_annotate/weights/yoloe-26s-seg.pt` | `31,072,171` | 29.6 MiB | YOLOE-26s-seg open-vocab detector/seg *(requires `mobileclip2_b.ts` for text prompts)* | Yes |
-| 2 | `backend/auto_annotate/weights/mobile_sam.pt` | `40,728,226` | 38.8 MiB | Lightweight Smart Select & polygon refiner | Yes |
-| 3 | `backend/auto_annotate/weights/sam2.1_t.pt` | `78,105,722` | 74.5 MiB | Fast SAM 2.1 Tiny polygon refiner | Yes |
-| 4 | `backend/auto_annotate/weights/sam2.1_s.pt` | `92,319,866` | 88.0 MiB | High-precision SAM 2.1 Small polygon refiner | Yes |
+| 2 | `backend/auto_annotate/weights/yolov8_hand_best.pt` | `22,520,995` | 21.5 MiB | Custom fine-tuned YOLOv8 Hand detector (`yolov8-hand-detect`, fixed class `hand`) | Yes |
+| 3 | `backend/auto_annotate/weights/mobile_sam.pt` | `40,728,226` | 38.8 MiB | Lightweight Smart Select & polygon refiner | Yes |
+| 4 | `backend/auto_annotate/weights/sam2.1_t.pt` | `78,105,722` | 74.5 MiB | Fast SAM 2.1 Tiny polygon refiner | Yes |
+| 5 | `backend/auto_annotate/weights/sam2.1_s.pt` | `92,319,866` | 88.0 MiB | High-precision SAM 2.1 Small polygon refiner | Yes |
 
 ---
 
