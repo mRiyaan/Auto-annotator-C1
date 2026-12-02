@@ -122,15 +122,19 @@ def refresh_workspace(project: AgentProject) -> None:
 
 
 def sync_skills(project_id: str) -> None:
-    """Copy the bundled CV-engineer skills into the project (keeps local edits)."""
+    """Copy the bundled CV-engineer skills into the project.
+
+    Bundled skills are refreshed on every call so projects pick up updates; the
+    agent cannot write to .claude/skills, and extra project-only skills are kept.
+    """
     dest_root = project_dir(project_id) / ".claude" / "skills"
     dest_root.mkdir(parents=True, exist_ok=True)
     src_root = agent_config.SKILLS_TEMPLATE_DIR
     if not src_root.exists():
         return
     for skill in src_root.iterdir():
-        if skill.is_dir() and not (dest_root / skill.name).exists():
-            shutil.copytree(skill, dest_root / skill.name)
+        if skill.is_dir():
+            shutil.copytree(skill, dest_root / skill.name, dirs_exist_ok=True)
 
 
 def create_project(body: AgentProjectCreate) -> AgentProject:

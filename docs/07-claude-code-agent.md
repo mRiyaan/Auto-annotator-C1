@@ -30,6 +30,11 @@ pages are under **More tools**.
   `approve_batch` pauses the agent until someone clicks **Approve** in the page.
   `show_page` puts a button in the agent log that opens `/verify` (grid, with
   job / batch / filter set) or `/verify/edit` (the editor, optionally on one frame).
+- **Models.** `list_models` includes the custom **YOLOv8 Hand** detector
+  (`yolov8-hand-detect`, fixed class `hand`). The `choose-annotation-model`
+  skill prefers it whenever the project's classes include `hand`. Bundled
+  skills are copied into each project again before every task, so updates
+  reach existing projects.
 - **No shell.** The agent only has the `cv` tools plus Read/Write/Edit/Glob/Grep,
   limited to its project folder (writes only to `memory/` and `CLAUDE.md`).
   All GPU work goes through the existing queue, so it never competes for VRAM.
@@ -66,7 +71,8 @@ pages are under **More tools**.
 - `/verify`: the batch grid. Accept / reject, approve batches, filter by
   status, reason and batch, export the accepted frames as a local ZIP.
 - `/verify/edit`: the full editor from Annotate Manually (boxes, polygons,
-  drag, SAM 2.1 Smart Select, Find Objects with AI, undo/redo, Save & Accept)
+  drag, SAM 2.1 Smart Select, Find Objects with AI including the YOLOv8 Hand
+  batch scan and the ViT reference pool, undo/redo, Save & Accept)
   on the same job. Open it with **Edit Frames** / **Edit Rejected**, or **Edit
   this frame (E)** in the lightbox.
 

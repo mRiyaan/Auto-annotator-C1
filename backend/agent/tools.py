@@ -115,8 +115,10 @@ def build_cv_server(
 
     @tool(
         "list_models",
-        "List annotation models (VLMs, open-vocabulary detectors, YOLOE) and SAM "
-        "polygon refiners available on this machine, with availability notes.",
+        "List annotation models (VLMs, open-vocabulary detectors, YOLOE, custom "
+        "fine-tuned YOLO such as YOLOv8 Hand) and SAM polygon refiners available "
+        "on this machine. A detector with non-empty `fixedClasses` only detects "
+        "those classes and ignores the prompt.",
         {},
     )
     async def list_models(_args: Dict[str, Any]) -> Dict[str, Any]:
@@ -128,7 +130,7 @@ def build_cv_server(
             "detectors": [
                 {k: d.get(k) for k in (
                     "id", "label", "engine", "available", "supportsFewShot",
-                    "supportsPolygon", "note",
+                    "supportsPolygon", "fixedClasses", "note",
                 )}
                 for d in cat.get("detectors", [])
             ],
@@ -290,7 +292,8 @@ def build_cv_server(
         "start_auto_annotate",
         "Create and queue an auto-annotation job on the linked Roboflow project. "
         "Pick `modelId` from list_models. `prompt` is the detection instruction; "
-        "`classes` the label names. fetchScope: unannotated | annotated | batch | "
+        "`classes` the label names (for a fixed-class model such as "
+        "yolov8-hand-detect, use its fixedClasses). fetchScope: unannotated | annotated | batch | "
         "all. outputMode: bbox | polygon | both. Returns the job id.",
         {
             "type": "object",
