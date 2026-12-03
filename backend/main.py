@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import platform
 import uuid
 from contextlib import asynccontextmanager
@@ -10,10 +11,21 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import AsyncGenerator, List, Optional
 
+from safe_stdio import install_safe_stdio
+
+install_safe_stdio()
+
+if not logging.getLogger().handlers:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+    )
+
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
 
+from auto_annotate import db as aa_db
 from auto_annotate.manager import auto_annotate_manager
 from auto_annotate.pytorch_engine import pytorch_engine
 from auto_annotate.router import router as auto_annotate_router
@@ -46,16 +58,33 @@ from services.media_service import (
 
 
 SERVER_BOOT_ID = uuid.uuid4().hex
+logger = logging.getLogger("control_one.main")
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     db.init_db()
+    aa_db.init_auto_db()
+    recovered = aa_db.recover_interrupted_jobs()
+    if recovered:
+        logger.warning(
+            "Recovered %d interrupted auto-annotate job(s) left in fetching/running/queued state.",
+            recovered,
+        )
     try:
         yield
     finally:
-        auto_annotate_manager.clear_memory_cache()
-        pytorch_engine.reset_visual_query()
+        for label, cleanup in (
+            ("auto_annotate_manager", auto_annotate_manager.clear_memory_cache),
+            ("pytorch_visual_query", pytorch_engine.reset_visual_query),
+            ("pytorch_engine", pytorch_engine.unload_pytorch),
+            ("mlx_engine", mlx_engine.unload),
+            ("florence_engine", florence_engine.unload),
+        ):
+            try:
+                cleanup()
+            except Exception as exc:
+                logger.warning("Shutdown cleanup skipped for %s: %s", label, exc)
 
 
 app = FastAPI(

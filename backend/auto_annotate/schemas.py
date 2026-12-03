@@ -166,6 +166,7 @@ class RoboflowInspectResponse(BaseModel):
     projectName: str
     projectType: str
     classes: List[str] = Field(default_factory=list)
+    datasetImages: int = 0
     totalImages: int = 0
     unannotatedImages: int = 0
     keyWorkspaceSlug: Optional[str] = None
