@@ -536,6 +536,18 @@ export function AutoAnnotateView() {
     } else if (!apiKey.trim() || !projectSlug.trim()) {
       setSubmitError("Roboflow API Key and Project Slug are required.");
       return;
+    } else if (fetchScope === "batch" && !sourceBatchId.trim()) {
+      setSubmitError("Select or enter a Roboflow Batch ID first.");
+      return;
+    } else if (
+      fetchScope === "annotation_job" &&
+      !sourceAnnotationJobId.trim() &&
+      !assigneeEmail.trim()
+    ) {
+      setSubmitError(
+        "Select a Roboflow Annotation Job or enter an Assignee Email ID first."
+      );
+      return;
     }
 
     const effectiveClassColors = isPlaceholderClassList(classColors)

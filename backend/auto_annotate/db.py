@@ -214,6 +214,34 @@ def init_auto_db(db_path: Path = aa_config.AUTO_DB_PATH) -> None:
             conn.commit()
 
 
+def recover_interrupted_jobs(db_path: Path = aa_config.AUTO_DB_PATH) -> int:
+    """Mark any jobs left in fetching/running/queued state across a server restart as failed."""
+    if not db_path.is_file():
+        return 0
+    recovered = 0
+    with _AUTO_DB_LOCK:
+        with _connect(db_path) as conn:
+            rows = conn.execute(
+                "SELECT id, record_json FROM auto_jobs WHERE status IN ('fetching', 'running', 'queued')"
+            ).fetchall()
+            for row in rows:
+                try:
+                    job = AutoJobRecord.model_validate_json(row["record_json"])
+                except Exception:
+                    continue
+                job.status = "failed"
+                if not job.errorMessage:
+                    job.errorMessage = "Interrupted by backend restart — please re-fetch or retry."
+                conn.execute(
+                    "UPDATE auto_jobs SET status = ?, record_json = ? WHERE id = ?",
+                    ("failed", job.model_dump_json(), str(row["id"])),
+                )
+                recovered += 1
+            if recovered:
+                conn.commit()
+    return recovered
+
+
 def _row_to_item(row: sqlite3.Row) -> AutoItemRecord:
     raw_dets = json.loads(row["detections_json"] or "[]")
     dets = [AutoDetection.model_validate(d) for d in raw_dets]

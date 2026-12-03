@@ -3967,6 +3967,20 @@ export function ManualAnnotatorView() {
       setManualFetchError("Enter Roboflow Private API Key and Project Slug first.");
       return;
     }
+    if (fetchScope === "batch" && !sourceBatchId.trim()) {
+      setManualFetchError("Select or enter a Roboflow Batch ID first.");
+      return;
+    }
+    if (
+      fetchScope === "annotation_job" &&
+      !sourceAnnotationJobId.trim() &&
+      !assigneeEmail.trim()
+    ) {
+      setManualFetchError(
+        "Select a Roboflow Annotation Job or enter an Assignee Email ID first."
+      );
+      return;
+    }
     setManualFetchBusy(true);
     setManualFetchError(null);
     setManualFetchProgress({
@@ -4002,7 +4016,10 @@ export function ManualAnnotatorView() {
         projectSlug: projectSlug.trim(),
         workspaceSlug: workspaceSlug.trim(),
         fetchScope,
-        annotationStatusFilter,
+        annotationStatusFilter:
+          fetchScope === "annotation_job" || fetchScope === "dataset"
+            ? annotationStatusFilter
+            : "all",
         pullWithAnnotations,
         sourceBatchId: fetchScope === "batch" ? sourceBatchId.trim() : "",
         sourceAnnotationJobId:

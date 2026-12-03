@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import shutil
 import tempfile
@@ -19,6 +20,7 @@ from PIL import Image
 from roboflow import Roboflow
 from roboflow.adapters import rfapi
 
+from safe_stdio import suppress_thread_stdout
 from auto_annotate import config as aa_config
 from auto_annotate.schemas import (
     AutoBatchSummary,
@@ -32,7 +34,24 @@ from auto_annotate.schemas import (
     RoboflowInspectResponse,
 )
 
+logger = logging.getLogger("auto_annotate.roboflow")
 _SAFE_NAME_RE = re.compile(r"[^a-zA-Z0-9._-]+")
+
+
+def _safe_int(val: Any, default: int = 0) -> int:
+    if val is None or isinstance(val, bool):
+        return default
+    if isinstance(val, (int, float)):
+        return int(val)
+    if isinstance(val, str):
+        clean = val.strip()
+        if not clean:
+            return default
+        try:
+            return int(float(clean))
+        except ValueError:
+            return default
+    return default
 
 
 def _safe_stem_filename(name: str) -> str:
@@ -101,26 +120,26 @@ def _parse_annotation_job_entry(
         return None
     name = str(raw.get("name") or raw.get("jobName") or f"Job {idx}").strip()
     status = str(raw.get("status") or raw.get("stage") or "").strip()
-    num_imgs = int(
+    raw_images = raw.get("images")
+    if isinstance(raw_images, (int, float)):
+        images_fallback = int(raw_images)
+    elif isinstance(raw_images, list):
+        images_fallback = len(raw_images)
+    else:
+        images_fallback = 0
+    num_imgs = _safe_int(
         raw.get("numImages")
         or raw.get("imagesCount")
         or raw.get("imageCount")
         or raw.get("totalImages")
-        or raw.get("images")
-        if isinstance(raw.get("images"), (int, float))
-        else (
-            raw.get("numImages")
-            or raw.get("imagesCount")
-            or raw.get("imageCount")
-            or raw.get("totalImages")
-            or (len(raw["images"]) if isinstance(raw.get("images"), list) else 0)
-        )
+        or images_fallback,
+        0,
     )
-    ann_cnt = int(
+    ann_cnt = _safe_int(
         raw.get("annotated")
         or raw.get("annotatedCount")
-        or raw.get("numAnnotated")
-        or 0
+        or raw.get("numAnnotated"),
+        0,
     )
     if num_imgs == 0 and ann_cnt > 0:
         num_imgs = ann_cnt
@@ -199,14 +218,14 @@ def _list_annotation_jobs(project: Any) -> List[RoboflowAnnotationJobInfo]:
         if hasattr(project, "get_annotation_jobs"):
             _absorb(project.get_annotation_jobs())
     except Exception as exc:
-        print(f"[roboflow] get_annotation_jobs failed: {exc}", flush=True)
+        logger.warning("[roboflow] get_annotation_jobs failed: %s", exc)
 
     try:
         if hasattr(project, "get_annotation_jobs_admin"):
             cursor: Optional[str] = None
-            for _ in range(10):
+            for _ in range(15):
                 res = project.get_annotation_jobs_admin(
-                    limit=50, after=cursor, show_empty=True
+                    limit=200, after=cursor, show_empty=True
                 )
                 _absorb(res)
                 next_cur = (
@@ -218,7 +237,7 @@ def _list_annotation_jobs(project: Any) -> List[RoboflowAnnotationJobInfo]:
                     break
                 cursor = str(next_cur)
     except Exception as exc:
-        print(f"[roboflow] get_annotation_jobs_admin failed: {exc}", flush=True)
+        logger.warning("[roboflow] get_annotation_jobs_admin failed: %s", exc)
 
     # Enrich missing assignee metadata if there is a small set of jobs
     if len(by_id) <= 20 and hasattr(project, "get_annotation_job"):
@@ -242,7 +261,7 @@ def _list_annotation_jobs(project: Any) -> List[RoboflowAnnotationJobInfo]:
                         if info.annotatedCount == 0 and parsed.annotatedCount > 0:
                             info.annotatedCount = parsed.annotatedCount
             except Exception as exc:
-                print(f"[roboflow] get_annotation_job({jid}) failed: {exc}", flush=True)
+                logger.warning("[roboflow] get_annotation_job(%s) failed: %s", jid, exc)
 
     return list(by_id.values())
 
@@ -349,24 +368,25 @@ def _resolve_workspace_and_project(
     clean_key = api_key.strip()
     explicit_ws, clean_proj = _parse_roboflow_target(project_slug, workspace_slug)
 
-    rf = Roboflow(api_key=clean_key)
-    key_ws = str(getattr(rf, "current_workspace", "") or "").strip()
-    ws = rf.workspace(explicit_ws) if explicit_ws else rf.workspace()
-    ws_url = str(getattr(ws, "url", "") or explicit_ws or key_ws).strip()
+    with suppress_thread_stdout():
+        rf = Roboflow(api_key=clean_key)
+        key_ws = str(getattr(rf, "current_workspace", "") or "").strip()
+        ws = rf.workspace(explicit_ws) if explicit_ws else rf.workspace()
+        ws_url = str(getattr(ws, "url", "") or explicit_ws or key_ws).strip()
 
-    matched_slug, ws_slugs = _match_project_in_workspace(ws, clean_proj)
-    target_slug = matched_slug or clean_proj
+        matched_slug, ws_slugs = _match_project_in_workspace(ws, clean_proj)
+        target_slug = matched_slug or clean_proj
 
-    try:
-        project = ws.project(target_slug)
-    except Exception as proj_exc:
-        if ws_slugs:
-            preview = ", ".join(ws_slugs[:10])
-            raise RuntimeError(
-                f"Project '{target_slug}' not found or inaccessible in workspace '{ws_url}'. "
-                f"Available projects in '{ws_url}': {preview}. ({proj_exc})"
-            ) from proj_exc
-        raise
+        try:
+            project = ws.project(target_slug)
+        except Exception as proj_exc:
+            if ws_slugs:
+                preview = ", ".join(ws_slugs[:10])
+                raise RuntimeError(
+                    f"Project '{target_slug}' not found or inaccessible in workspace '{ws_url}'. "
+                    f"Available projects in '{ws_url}': {preview}. ({proj_exc})"
+                ) from proj_exc
+            raise
 
     proj_id = str(getattr(project, "id", "") or "").strip()
     if "/" in proj_id:
@@ -380,10 +400,14 @@ def _resolve_workspace_and_project(
         if ws_slugs
         else None
     )
-    print(
-        f"[roboflow] resolved key_ws={key_ws or '?'} target_ws={proj_ws} project={canonical_slug} "
-        f"in_ws_list={in_ws_list} ws_projects_count={len(ws_slugs)} public={getattr(project, 'public', None)}",
-        flush=True,
+    logger.info(
+        "[roboflow] resolved key_ws=%s target_ws=%s project=%s in_ws_list=%s ws_projects_count=%d public=%s",
+        key_ws or "?",
+        proj_ws,
+        canonical_slug,
+        in_ws_list,
+        len(ws_slugs),
+        getattr(project, "public", None),
     )
     return rf, ws, project, key_ws, proj_ws, canonical_slug
 
@@ -417,17 +441,24 @@ def inspect_project(
                 continue
             seen_batch_ids.add(bid)
             bname = str(b.get("name") or b.get("batchName") or bid)
-            bcount = int(b.get("images") or b.get("numImages") or b.get("count") or 0)
+            bcount = _safe_int(
+                b.get("images") or b.get("numImages") or b.get("count"), 0
+            )
             batches_out.append(
                 RoboflowBatchInfo(id=bid, name=bname, imagesCount=bcount)
             )
     except Exception as exc:
-        print(f"[roboflow] get_batches failed for {proj_ws}/{canonical_slug}: {exc}", flush=True)
+        logger.warning(
+            "[roboflow] get_batches failed for %s/%s: %s",
+            proj_ws,
+            canonical_slug,
+            exc,
+        )
         batches_out = []
 
     if not batches_out and hasattr(project, "get_annotation_batches"):
         try:
-            raw_ab = project.get_annotation_batches(limit=50, show_empty=True)
+            raw_ab = project.get_annotation_batches(limit=200, show_empty=True)
             rows = (
                 raw_ab.get("batches")
                 or raw_ab.get("annotationBatches")
@@ -444,12 +475,19 @@ def inspect_project(
                     continue
                 seen_batch_ids.add(bid)
                 bname = str(b.get("name") or b.get("batchName") or bid)
-                bcount = int(b.get("numImages") or b.get("imagesCount") or b.get("images") or 0)
+                bcount = _safe_int(
+                    b.get("numImages") or b.get("imagesCount") or b.get("images"), 0
+                )
                 batches_out.append(
                     RoboflowBatchInfo(id=bid, name=bname, imagesCount=bcount)
                 )
         except Exception as exc:
-            print(f"[roboflow] get_annotation_batches failed for {proj_ws}/{canonical_slug}: {exc}", flush=True)
+            logger.warning(
+                "[roboflow] get_annotation_batches failed for %s/%s: %s",
+                proj_ws,
+                canonical_slug,
+                exc,
+            )
 
     annotation_jobs = _list_annotation_jobs(project)
 
@@ -460,22 +498,32 @@ def inspect_project(
             if isinstance(v_info, list):
                 versions_count = len(v_info)
         except Exception as exc:
-            print(f"[roboflow] get_version_information failed for {proj_ws}/{canonical_slug}: {exc}", flush=True)
+            logger.warning(
+                "[roboflow] get_version_information failed for %s/%s: %s",
+                proj_ws,
+                canonical_slug,
+                exc,
+            )
 
-    print(
-        f"[roboflow] inspect metadata for {proj_ws}/{canonical_slug}: "
-        f"batches={len(batches_out)} ann_jobs={len(annotation_jobs)} versions={versions_count}",
-        flush=True,
+    logger.info(
+        "[roboflow] inspect metadata for %s/%s: batches=%d ann_jobs=%d versions=%d",
+        proj_ws,
+        canonical_slug,
+        len(batches_out),
+        len(annotation_jobs),
+        versions_count,
     )
 
     warning: Optional[str] = None
     try:
         if hasattr(project, "search"):
-            project.search(limit=1, fields=["id"])
+            project.search(limit=1, fields=["id"], batch=None)
     except Exception as search_exc:
-        print(
-            f"[roboflow] inspect search probe failed for {proj_ws}/{canonical_slug}: {search_exc}",
-            flush=True,
+        logger.warning(
+            "[roboflow] inspect search probe failed for %s/%s: %s",
+            proj_ws,
+            canonical_slug,
+            search_exc,
         )
         if key_ws and proj_ws and key_ws.lower() != proj_ws.lower():
             warning = (
@@ -509,14 +557,18 @@ def inspect_project(
                     f"with access to this project/folder, or generate a Dataset Version in Roboflow."
                 )
 
+    dataset_imgs = _safe_int(getattr(project, "images", 0), 0)
+    unannotated_imgs = _safe_int(getattr(project, "unannotated", 0), 0)
+
     return RoboflowInspectResponse(
         workspaceSlug=proj_ws,
         projectSlug=canonical_slug,
         projectName=str(getattr(project, "name", "") or canonical_slug),
         projectType=str(getattr(project, "type", "") or "object-detection"),
         classes=classes,
-        totalImages=int(getattr(project, "images", 0) or 0),
-        unannotatedImages=int(getattr(project, "unannotated", 0) or 0),
+        datasetImages=dataset_imgs,
+        totalImages=dataset_imgs + unannotated_imgs,
+        unannotatedImages=unannotated_imgs,
         keyWorkspaceSlug=key_ws or None,
         warning=warning,
         batches=batches_out,
@@ -543,6 +595,26 @@ def _download_image_with_retry(url: str, dest: Path) -> None:
         raise last_exc
 
 
+def _has_raw_annotations(obj: Any) -> bool:
+    if not isinstance(obj, dict):
+        return False
+    for key in ("annotation", "annotations"):
+        val = obj.get(key)
+        if isinstance(val, list) and val:
+            return True
+        if isinstance(val, dict):
+            for sub in ("boxes", "polygons", "annotations"):
+                if isinstance(val.get(sub), list):
+                    return True
+            for sub_val in val.values():
+                if isinstance(sub_val, dict) and any(
+                    isinstance(sub_val.get(k), list)
+                    for k in ("boxes", "polygons", "annotations")
+                ):
+                    return True
+    return False
+
+
 def _entry_annotation_count(entry: Dict[str, Any]) -> Optional[int]:
     """Return known annotation count for a Roboflow search/image entry, or None if unknown."""
     anns = entry.get("annotations")
@@ -566,11 +638,21 @@ def _entry_annotation_count(entry: Dict[str, Any]) -> Optional[int]:
         return 1 if entry["annotated"] else 0
     cached = entry.get("_cached_info")
     if isinstance(cached, dict):
-        ann_obj = cached.get("annotation") or {}
-        if isinstance(ann_obj, dict):
-            boxes = ann_obj.get("boxes") or ann_obj.get("polygons") or []
-            if isinstance(boxes, list):
-                return len(boxes)
+        for ann_key in ("annotation", "annotations"):
+            ann_obj = cached.get(ann_key)
+            if isinstance(ann_obj, list):
+                return len(ann_obj)
+            if isinstance(ann_obj, dict):
+                boxes = (
+                    ann_obj.get("boxes")
+                    or ann_obj.get("polygons")
+                    or ann_obj.get("annotations")
+                )
+                if isinstance(boxes, list):
+                    return len(boxes)
+                cnt = ann_obj.get("count")
+                if isinstance(cnt, (int, float)):
+                    return int(cnt)
         if isinstance(cached.get("annotated"), bool):
             return 1 if cached["annotated"] else 0
         return 0
@@ -792,8 +874,13 @@ def _parse_roboflow_json_annotations(
     id_prefix: str,
 ) -> List[AutoDetection]:
     candidates: List[Any] = []
-    if isinstance(info, dict) and info.get("annotation") is not None:
-        candidates.append(info.get("annotation"))
+    if isinstance(info, dict):
+        if info.get("annotation") is not None:
+            candidates.append(info.get("annotation"))
+        if info.get("annotations") is not None:
+            candidates.append(info.get("annotations"))
+    if item.get("annotation") is not None:
+        candidates.append(item.get("annotation"))
     if item.get("annotations") is not None:
         candidates.append(item.get("annotations"))
 
@@ -814,6 +901,54 @@ def _parse_roboflow_json_annotations(
     return []
 
 
+def _fetch_image_detail_rest(
+    *,
+    api_key: str,
+    ws_slug: str,
+    proj_slug: str,
+    rf_id: str,
+    include_annotation: bool = True,
+) -> Optional[Dict[str, Any]]:
+    """Fetch image metadata (and optionally full annotation boxes/polygons) via Roboflow REST API."""
+    clean_key = (api_key or "").strip()
+    if not clean_key or not ws_slug or not proj_slug or not rf_id:
+        return None
+    url = f"https://api.roboflow.com/{ws_slug}/{proj_slug}/images/{rf_id}"
+    params: Dict[str, str] = {"api_key": clean_key}
+    if include_annotation:
+        params["include"] = "annotation"
+
+    last_exc: Optional[Exception] = None
+    for attempt in range(3):
+        try:
+            resp = requests.get(url, params=params, timeout=30)
+            if resp.status_code >= 500 or resp.status_code == 429:
+                last_exc = RuntimeError(f"HTTP {resp.status_code}")
+                time.sleep(0.5 * (attempt + 1))
+                continue
+            if not resp.ok:
+                return None
+            data = resp.json()
+            if not isinstance(data, dict):
+                return None
+            img_obj = (
+                dict(data["image"])
+                if isinstance(data.get("image"), dict)
+                else dict(data)
+            )
+            if "annotation" not in img_obj and data.get("annotation") is not None:
+                img_obj["annotation"] = data["annotation"]
+            if "annotations" not in img_obj and data.get("annotations") is not None:
+                img_obj["annotations"] = data["annotations"]
+            return img_obj
+        except Exception as exc:
+            last_exc = exc
+            time.sleep(0.5 * (attempt + 1))
+    if last_exc:
+        logger.warning("[roboflow] image detail lookup failed for %s: %s", rf_id, last_exc)
+    return None
+
+
 def _fetch_image_annotation_fallback(
     *,
     api_key: str,
@@ -821,21 +956,13 @@ def _fetch_image_annotation_fallback(
     proj_slug: str,
     rf_id: str,
 ) -> Optional[Dict[str, Any]]:
-    try:
-        url = f"https://api.roboflow.com/{ws_slug}/{proj_slug}/images/{rf_id}"
-        resp = requests.get(
-            url,
-            params={"api_key": api_key.strip(), "include": "annotation"},
-            timeout=30,
-        )
-        if not resp.ok:
-            return None
-        data = resp.json()
-        if isinstance(data, dict) and isinstance(data.get("image"), dict):
-            return data["image"]
-    except Exception as exc:
-        print(f"[roboflow] include=annotation fallback failed for {rf_id}: {exc}", flush=True)
-    return None
+    return _fetch_image_detail_rest(
+        api_key=api_key,
+        ws_slug=ws_slug,
+        proj_slug=proj_slug,
+        rf_id=rf_id,
+        include_annotation=True,
+    )
 
 
 def _parse_yolo_label_file(
@@ -995,6 +1122,9 @@ def _collect_job_entries(
     max_images: int,
     seen_ids: set[str],
     annotation_status_filter: str = "all",
+    api_key: Optional[str] = None,
+    ws_slug: Optional[str] = None,
+    proj_slug: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """Fetch ALL images belonging to a Roboflow Annotate job (unannotated, review, and dataset/annotated)."""
     by_id: Dict[str, Dict[str, Any]] = {}
@@ -1010,22 +1140,26 @@ def _collect_job_entries(
             by_id[rf_id] = dict(entry)
             order.append(rf_id)
 
+    search_fields = ["id", "name", "split", "annotations", "labels", "url"]
     search_variants: List[Dict[str, Any]] = [
         {
             "limit": 250,
-            "fields": ["id", "name", "split", "annotations", "labels"],
+            "fields": search_fields,
+            "batch": None,
             "annotation_job": True,
             "annotation_job_id": job_id,
         },
         {
             "limit": 250,
-            "fields": ["id", "name", "split", "annotations", "labels"],
+            "fields": search_fields,
+            "batch": None,
             "annotation_job_id": job_id,
             "in_dataset": True,
         },
         {
             "limit": 250,
-            "fields": ["id", "name", "split", "annotations", "labels"],
+            "fields": search_fields,
+            "batch": None,
             "annotation_job_id": job_id,
             "in_dataset": False,
         },
@@ -1037,7 +1171,12 @@ def _collect_job_entries(
                 for entry in page:
                     if isinstance(entry, dict) and entry.get("id"):
                         _record(entry)
-        except Exception:
+        except Exception as exc:
+            logger.warning(
+                "[roboflow] project.search_all(annotation_job_id=%s) failed: %s",
+                job_id,
+                exc,
+            )
             continue
 
     # Always also paginate `/annotation-jobs/{job_id}/images` so annotated/completed images are never missed
@@ -1046,9 +1185,13 @@ def _collect_job_entries(
         cursor: Optional[str] = None
         for _ in range(100):
             try:
-                res = project.get_annotation_job_images(job_id, limit=50, after=cursor)
+                res = project.get_annotation_job_images(job_id, limit=200, after=cursor)
             except Exception as exc:
-                print(f"[roboflow] get_annotation_job_images({job_id}) failed: {exc}", flush=True)
+                logger.warning(
+                    "[roboflow] get_annotation_job_images(%s) failed: %s",
+                    job_id,
+                    exc,
+                )
                 break
             if isinstance(res, dict):
                 rows = (
@@ -1100,7 +1243,11 @@ def _collect_job_entries(
                             if rf_id:
                                 _record({**row, "id": rf_id})
         except Exception as exc:
-            print(f"[roboflow] get_annotation_job({job_id}) inline images fallback failed: {exc}", flush=True)
+            logger.warning(
+                "[roboflow] get_annotation_job(%s) inline images fallback failed: %s",
+                job_id,
+                exc,
+            )
 
     candidates = [by_id[rf_id] for rf_id in order]
 
@@ -1111,10 +1258,23 @@ def _collect_job_entries(
         ]
         if unknown_entries:
             def _hydrate_status(ent: Dict[str, Any]) -> None:
-                try:
-                    ent["_cached_info"] = project.image(str(ent["id"]))
-                except Exception:
-                    ent["_cached_info"] = {}
+                rf_id = str(ent["id"])
+                fetched: Optional[Dict[str, Any]] = None
+                if api_key and ws_slug and proj_slug:
+                    fetched = _fetch_image_detail_rest(
+                        api_key=api_key,
+                        ws_slug=ws_slug,
+                        proj_slug=proj_slug,
+                        rf_id=rf_id,
+                        include_annotation=True,
+                    )
+                if fetched is None:
+                    try:
+                        with suppress_thread_stdout():
+                            fetched = project.image(rf_id)
+                    except Exception:
+                        fetched = {}
+                ent["_cached_info"] = fetched if isinstance(fetched, dict) else {}
 
             with ThreadPoolExecutor(max_workers=6) as pool:
                 list(pool.map(_hydrate_status, unknown_entries))
@@ -1179,17 +1339,16 @@ def _collect_entries_via_fallbacks(
     # Tier 1: workspace-level RoboQL search (`/search/v1`)
     ws_slugs = [slug for slug, _ in _extract_ws_project_entries(ws)] if ws is not None else []
     ws_queries: List[Tuple[str, bool]] = []
-    for prefix in (f"project:{proj_slug}", f"dataset:{proj_slug}"):
-        q_parts = [prefix]
+    if fetch_scope != "batch":
         if fetch_scope == "dataset":
-            q_parts.append("in-dataset:true")
-        elif fetch_scope == "batch" and source_batch_id:
-            q_parts.append(f"batch:{source_batch_id}")
-        ws_queries.append((" ".join(q_parts), False))
+            ws_queries.append((f"dataset:{proj_slug}", False))
+            ws_queries.append((f"project:{proj_slug}", False))
+        else:
+            ws_queries.append((f"project:{proj_slug}", False))
+            ws_queries.append((f"dataset:{proj_slug}", False))
 
-    if len(ws_slugs) <= 1:
-        unfiltered_q = "in-dataset:true" if fetch_scope == "dataset" else ""
-        ws_queries.append((unfiltered_q, True))
+        if len(ws_slugs) <= 1:
+            ws_queries.append(("*", True))
 
     for query, is_unfiltered in ws_queries:
         if order:
@@ -1202,7 +1361,7 @@ def _collect_entries_via_fallbacks(
                     proj_ws,
                     query=query,
                     page_size=50,
-                    fields=["id", "name", "split", "annotations", "labels"],
+                    fields=["id", "filename", "url", "annotations", "tags"],
                     continuation_token=token,
                 )
                 results = res.get("results") or [] if isinstance(res, dict) else []
@@ -1220,7 +1379,7 @@ def _collect_entries_via_fallbacks(
                     break
         except Exception as ws_exc:
             msg = f"workspace_search({query!r}) failed: {ws_exc}"
-            print(f"[roboflow] {msg}", flush=True)
+            logger.warning("[roboflow] %s", msg)
             fallback_notes.append(msg)
 
     # Tier 2a: annotation batches endpoints (`/annotation-batches`)
@@ -1232,7 +1391,7 @@ def _collect_entries_via_fallbacks(
             batch_ids = [source_batch_id]
         else:
             try:
-                raw_ab = project.get_annotation_batches(limit=50, show_empty=True)
+                raw_ab = project.get_annotation_batches(limit=200, show_empty=True)
                 rows = (
                     raw_ab.get("batches")
                     or raw_ab.get("annotationBatches")
@@ -1248,7 +1407,7 @@ def _collect_entries_via_fallbacks(
                 ]
             except Exception as ab_exc:
                 msg = f"get_annotation_batches failed: {ab_exc}"
-                print(f"[roboflow] {msg}", flush=True)
+                logger.warning("[roboflow] %s", msg)
                 fallback_notes.append(msg)
                 batch_ids = []
 
@@ -1257,11 +1416,11 @@ def _collect_entries_via_fallbacks(
             for _ in range(100):
                 try:
                     res = project.get_annotation_batch_images(
-                        bid, limit=50, after=cursor
+                        bid, limit=200, after=cursor
                     )
                 except Exception as abi_exc:
                     msg = f"get_annotation_batch_images({bid}) failed: {abi_exc}"
-                    print(f"[roboflow] {msg}", flush=True)
+                    logger.warning("[roboflow] %s", msg)
                     fallback_notes.append(msg)
                     break
                 rows = (
@@ -1318,7 +1477,7 @@ def _collect_entries_via_fallbacks(
                 ]
             except Exception as gb_exc:
                 msg = f"get_batches failed: {gb_exc}"
-                print(f"[roboflow] {msg}", flush=True)
+                logger.warning("[roboflow] %s", msg)
                 fallback_notes.append(msg)
 
         nested_job_ids: List[str] = []
@@ -1347,7 +1506,7 @@ def _collect_entries_via_fallbacks(
                                     nested_job_ids.append(jid)
             except Exception as gbi_exc:
                 msg = f"get_batch({bid}) failed: {gbi_exc}"
-                print(f"[roboflow] {msg}", flush=True)
+                logger.warning("[roboflow] %s", msg)
                 fallback_notes.append(msg)
 
         for jid in nested_job_ids:
@@ -1357,6 +1516,9 @@ def _collect_entries_via_fallbacks(
                 max_images=0,
                 seen_ids=set(),
                 annotation_status_filter="all",
+                api_key=api_key,
+                ws_slug=proj_ws,
+                proj_slug=proj_slug,
             ):
                 _record(ent)
 
@@ -1369,6 +1531,9 @@ def _collect_entries_via_fallbacks(
                 max_images=0,
                 seen_ids=set(),
                 annotation_status_filter="all",
+                api_key=api_key,
+                ws_slug=proj_ws,
+                proj_slug=proj_slug,
             ):
                 _record(ent)
 
@@ -1389,10 +1554,21 @@ def _collect_entries_via_fallbacks(
         ]
         if unknown_entries:
             def _hydrate(ent: Dict[str, Any]) -> None:
-                try:
-                    ent["_cached_info"] = project.image(str(ent["id"]))
-                except Exception:
-                    ent["_cached_info"] = {}
+                rf_id = str(ent["id"])
+                fetched = _fetch_image_detail_rest(
+                    api_key=api_key,
+                    ws_slug=proj_ws,
+                    proj_slug=proj_slug,
+                    rf_id=rf_id,
+                    include_annotation=True,
+                )
+                if fetched is None:
+                    try:
+                        with suppress_thread_stdout():
+                            fetched = project.image(rf_id)
+                    except Exception:
+                        fetched = {}
+                ent["_cached_info"] = fetched if isinstance(fetched, dict) else {}
 
             with ThreadPoolExecutor(max_workers=6) as pool:
                 list(pool.map(_hydrate, unknown_entries))
@@ -1437,17 +1613,23 @@ def _fetch_items_from_version_export(
     try:
         versions = list(project.versions() or [])
     except Exception as exc:
-        print(f"[roboflow] project.versions() failed for {ws_slug}/{canonical_slug}: {exc}", flush=True)
+        logger.warning(
+            "[roboflow] project.versions() failed for %s/%s: %s",
+            ws_slug,
+            canonical_slug,
+            exc,
+        )
         return None
     if not versions:
-        print(f"[roboflow] no generated dataset versions available for {ws_slug}/{canonical_slug}", flush=True)
+        logger.info(
+            "[roboflow] no generated dataset versions available for %s/%s",
+            ws_slug,
+            canonical_slug,
+        )
         return None
 
     def _ver_num(v: Any) -> int:
-        try:
-            return int(str(getattr(v, "version", 0) or 0))
-        except Exception:
-            return 0
+        return _safe_int(getattr(v, "version", 0), 0)
 
     latest_ver = sorted(versions, key=_ver_num, reverse=True)[0]
     img_exts = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
@@ -1456,14 +1638,19 @@ def _fetch_items_from_version_export(
         tmp_path = Path(tmp_dir)
         export_fmt = "yolov8"
         try:
-            latest_ver.download("yolov8", location=str(tmp_path), overwrite=True)
+            with suppress_thread_stdout():
+                latest_ver.download("yolov8", location=str(tmp_path), overwrite=True)
         except Exception as y_exc:
-            print(f"[roboflow] version.download('yolov8') failed ({y_exc}); trying 'coco'", flush=True)
+            logger.warning(
+                "[roboflow] version.download('yolov8') failed (%s); trying 'coco'",
+                y_exc,
+            )
             export_fmt = "coco"
             try:
-                latest_ver.download("coco", location=str(tmp_path), overwrite=True)
+                with suppress_thread_stdout():
+                    latest_ver.download("coco", location=str(tmp_path), overwrite=True)
             except Exception as c_exc:
-                print(f"[roboflow] version.download('coco') failed: {c_exc}", flush=True)
+                logger.warning("[roboflow] version.download('coco') failed: %s", c_exc)
                 return None
 
         yolo_id_to_name: Dict[int, str] = {
@@ -1696,6 +1883,10 @@ def fetch_project_images(
                 rev = (aj.reviewerEmail or "").strip().lower()
                 if clean_email in lab or clean_email in rev:
                     target_job_ids.append(aj.id)
+            if not target_job_ids:
+                for aj in all_ann_jobs:
+                    if clean_email in (aj.name or "").strip().lower():
+                        target_job_ids.append(aj.id)
         if not target_job_ids:
             raise RuntimeError(
                 "No Roboflow annotation job matched. Pick an Annotation Job from the list or check the Assignee Email ID."
@@ -1708,6 +1899,9 @@ def fetch_project_images(
                 max_images=remaining,
                 seen_ids=seen_rf_ids,
                 annotation_status_filter=annotation_status_filter,
+                api_key=api_key,
+                ws_slug=ws_slug,
+                proj_slug=canonical_slug,
             )
             raw_items.extend(entries)
             if max_images > 0 and len(raw_items) >= max_images:
@@ -1716,7 +1910,8 @@ def fetch_project_images(
     else:
         search_kwargs: Dict[str, Any] = {
             "limit": 250,
-            "fields": ["id", "name", "split", "annotations", "labels"],
+            "fields": ["id", "name", "split", "annotations", "labels", "url"],
+            "batch": None,
         }
         if fetch_scope == "batch" and source_batch_id:
             search_kwargs["batch"] = True
@@ -1745,9 +1940,11 @@ def fetch_project_images(
                 if max_images > 0 and len(raw_items) >= max_images:
                     break
         except Exception as search_exc:
-            print(
-                f"[roboflow] project.search_all failed for {ws_slug}/{canonical_slug}: {search_exc}; trying fallbacks",
-                flush=True,
+            logger.warning(
+                "[roboflow] project.search_all failed for %s/%s: %s; trying fallbacks",
+                ws_slug,
+                canonical_slug,
+                search_exc,
             )
             try:
                 raw_items = _collect_entries_via_fallbacks(
@@ -1823,26 +2020,51 @@ def fetch_project_images(
         batch_id = f"batch-{batch_num:02d}"
 
         url = item.get("url") or (item.get("urls") or {}).get("original")
-        raw_name = item.get("name")
+        raw_name = item.get("name") or item.get("filename")
         info: Optional[Dict[str, Any]] = (
             item.get("_cached_info") if isinstance(item.get("_cached_info"), dict) else None
         )
         if not url or not raw_name:
             if not info:
-                info = project.image(rf_id)
-            if not url:
-                url = (info.get("urls") or {}).get("original") or info.get("url")
-            if not raw_name and info.get("name"):
-                raw_name = info.get("name")
-        elif pull_annotations and info is None:
-            try:
-                info = project.image(rf_id)
-            except Exception as exc:
-                print(
-                    f"[roboflow] project.image({rf_id}) annotation lookup failed: {exc}",
-                    flush=True,
+                info = _fetch_image_detail_rest(
+                    api_key=api_key,
+                    ws_slug=ws_slug,
+                    proj_slug=canonical_slug,
+                    rf_id=rf_id,
+                    include_annotation=pull_annotations,
                 )
-                info = None
+            if not info:
+                try:
+                    with suppress_thread_stdout():
+                        info = project.image(rf_id)
+                except Exception as exc:
+                    logger.warning("[roboflow] project.image(%s) lookup failed: %s", rf_id, exc)
+                    info = {}
+            if not url and isinstance(info, dict):
+                url = (info.get("urls") or {}).get("original") or info.get("url")
+            if not raw_name and isinstance(info, dict):
+                raw_name = info.get("name") or info.get("filename")
+        elif pull_annotations and not _has_raw_annotations(item) and not _has_raw_annotations(info):
+            fetched_info = _fetch_image_detail_rest(
+                api_key=api_key,
+                ws_slug=ws_slug,
+                proj_slug=canonical_slug,
+                rf_id=rf_id,
+                include_annotation=True,
+            )
+            if fetched_info is None:
+                try:
+                    with suppress_thread_stdout():
+                        fetched_info = project.image(rf_id)
+                except Exception as exc:
+                    logger.warning(
+                        "[roboflow] project.image(%s) annotation lookup failed: %s",
+                        rf_id,
+                        exc,
+                    )
+                    fetched_info = None
+            if isinstance(fetched_info, dict):
+                info = {**(info or {}), **fetched_info}
         if not url:
             raise RuntimeError(f"Roboflow image {rf_id} has no downloadable URL.")
 
@@ -2493,7 +2715,8 @@ def _resolve_source_batch_id(
                 pass
     if rf_ids and hasattr(project, "image"):
         try:
-            info = project.image(rf_ids[0])
+            with suppress_thread_stdout():
+                info = project.image(rf_ids[0])
             if isinstance(info, dict):
                 bid = info.get("batch") or info.get("batchId")
                 if not bid and isinstance(info.get("batches"), list) and info["batches"]:
@@ -2785,12 +3008,13 @@ def push_accepted_to_roboflow(
       - same_project_annotate: save annotations in-place on fetched images keeping them staged in Annotate (addToDataset=False)
       - same_project_new_folder: save annotations on fetched images & move/organize into a new Roboflow folder/batch
     """
-    rf = Roboflow(api_key=api_key.strip())
-    ws = (
-        rf.workspace(workspace_slug.strip())
-        if workspace_slug and workspace_slug.strip()
-        else rf.workspace()
-    )
+    with suppress_thread_stdout():
+        rf = Roboflow(api_key=api_key.strip())
+        ws = (
+            rf.workspace(workspace_slug.strip())
+            if workspace_slug and workspace_slug.strip()
+            else rf.workspace()
+        )
     rf_project_type = (
         "instance-segmentation"
         if job.projectType == "instance-segmentation"
@@ -2801,32 +3025,34 @@ def push_accepted_to_roboflow(
 
     if push_destination == "new_project":
         slug = _normalize_project_slug(target_project_name or f"{job.projectSlug}-auto-annotated")
-        try:
-            project = ws.project(slug)
-        except Exception:
-            project = ws.create_project(
-                project_name=slug,
-                project_type=rf_project_type,
-                project_license=license_val,
-                annotation=slug,
-            )
+        with suppress_thread_stdout():
+            try:
+                project = ws.project(slug)
+            except Exception:
+                project = ws.create_project(
+                    project_name=slug,
+                    project_type=rf_project_type,
+                    project_license=license_val,
+                    annotation=slug,
+                )
 
         folder_label = (target_folder_name or batch_name).strip() or batch_name
         zip_fallback_reason: Optional[str] = None
         try:
-            status = ws.upload_dataset(
-                dataset_path=str(zip_path),
-                project_name=slug,
-                project_license=license_val,
-                project_type=rf_project_type,
-                batch_name=folder_label,
-                tags=tag_list,
-                use_zip_upload=True,
-                annotation_overwrite=True,
-                wait=True,
-                poll_interval=3.0,
-                poll_timeout=600.0,
-            )
+            with suppress_thread_stdout():
+                status = ws.upload_dataset(
+                    dataset_path=str(zip_path),
+                    project_name=slug,
+                    project_license=license_val,
+                    project_type=rf_project_type,
+                    batch_name=folder_label,
+                    tags=tag_list,
+                    use_zip_upload=True,
+                    annotation_overwrite=True,
+                    wait=True,
+                    poll_interval=3.0,
+                    poll_timeout=600.0,
+                )
             all_ids = [e["item"].id for e in eligible_entries]
             return {
                 "pushDestination": "new_project",
@@ -2874,7 +3100,8 @@ def push_accepted_to_roboflow(
 
     # All `same_project_*` modes target the original Roboflow source project
     slug = job.projectSlug.strip()
-    project = ws.project(slug)
+    with suppress_thread_stdout():
+        project = ws.project(slug)
     effective_add_to_dataset = (
         True
         if push_destination == "same_project_dataset"

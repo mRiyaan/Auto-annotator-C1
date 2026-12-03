@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import math
 import re
 import shutil
@@ -287,6 +288,21 @@ async def create_auto_job(
         raise HTTPException(
             status_code=400, detail="Roboflow API key and project slug are required."
         )
+    if not is_retry:
+        if fetchScope == "batch" and not sourceBatchId.strip():
+            raise HTTPException(
+                status_code=400,
+                detail="Select or enter a Roboflow Batch ID when Fetch Filter is set to Specific Roboflow Batch.",
+            )
+        if (
+            fetchScope == "annotation_job"
+            and not sourceAnnotationJobId.strip()
+            and not assigneeEmail.strip()
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="Select a Roboflow Annotation Job or enter an Assignee Email ID when Fetch Filter is set to Assigned Annotation Job.",
+            )
     try:
         detector = aa_config.get_detector_entry(modelId)
     except ValueError as exc:
@@ -643,7 +659,6 @@ async def create_auto_job(
             aa_db.insert_items(pulled["items"])
             auto_annotate_manager.enqueue(job_id)
         except Exception as exc:
-            print(f"[auto-annotate] fetch failed for {job_id}: {exc}", flush=True)
             err_job = aa_db.get_job(job_id)
             if err_job:
                 err_job.status = "failed"
@@ -657,6 +672,12 @@ async def create_auto_job(
                     subtext=str(exc),
                     job=err_job,
                 )
+            try:
+                logging.getLogger("auto_annotate.router").warning(
+                    "[auto-annotate] fetch failed for %s: %s", job_id, exc
+                )
+            except Exception:
+                pass
 
     threading.Thread(target=_fetch_then_queue, daemon=True).start()
     return record
@@ -671,6 +692,20 @@ def create_manual_fetch_job(body: ManualFetchJobRequest) -> AutoJobRecord:
     if not clean_key or not clean_proj:
         raise HTTPException(
             status_code=400, detail="Roboflow API key and project slug are required."
+        )
+    if body.fetchScope == "batch" and not body.sourceBatchId.strip():
+        raise HTTPException(
+            status_code=400,
+            detail="Select or enter a Roboflow Batch ID when Fetch Filter is set to Specific Roboflow Batch.",
+        )
+    if (
+        body.fetchScope == "annotation_job"
+        and not body.sourceAnnotationJobId.strip()
+        and not body.assigneeEmail.strip()
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Select a Roboflow Annotation Job or enter an Assignee Email ID when Fetch Filter is set to Assigned Annotation Job.",
         )
 
     now = datetime.now(timezone.utc)
@@ -801,7 +836,6 @@ def create_manual_fetch_job(body: ManualFetchJobRequest) -> AutoJobRecord:
                 job=hydrated,
             )
         except Exception as exc:
-            print(f"[auto-annotate] manual fetch failed for {job_id}: {exc}", flush=True)
             err_job = aa_db.get_job(job_id)
             if err_job:
                 err_job.status = "failed"
@@ -815,6 +849,12 @@ def create_manual_fetch_job(body: ManualFetchJobRequest) -> AutoJobRecord:
                     subtext=str(exc),
                     job=err_job,
                 )
+            try:
+                logging.getLogger("auto_annotate.router").warning(
+                    "[auto-annotate] manual fetch failed for %s: %s", job_id, exc
+                )
+            except Exception:
+                pass
 
     threading.Thread(target=_fetch_only_worker, daemon=True).start()
     return record

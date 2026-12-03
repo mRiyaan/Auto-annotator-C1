@@ -145,6 +145,7 @@ export function RoboflowSourceCard({
       }
       onInspectSuccess?.(info);
     } catch (err) {
+      setInspectInfo(null);
       setInspectError(
         err instanceof Error ? err.message : "Failed to inspect Roboflow project."
       );
@@ -286,8 +287,8 @@ export function RoboflowSourceCard({
               {inspectInfo.projectType}
             </span>
             <span className="font-mono-tech rounded-full border border-[#303035] bg-[#1D1D22] px-2.5 py-1 text-[11px] text-white">
-              {inspectInfo.totalImages} total · {inspectInfo.unannotatedImages}{" "}
-              unannotated
+              {inspectInfo.datasetImages ?? inspectInfo.totalImages} in dataset ·{" "}
+              {inspectInfo.unannotatedImages} unannotated
             </span>
             {inspectInfo.annotationJobs &&
               inspectInfo.annotationJobs.length > 0 && (

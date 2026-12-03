@@ -160,6 +160,7 @@ export interface RoboflowInspectResponse {
   projectName: string;
   projectType: string;
   classes: string[];
+  datasetImages?: number;
   totalImages: number;
   unannotatedImages: number;
   keyWorkspaceSlug?: string | null;
