@@ -5,6 +5,7 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import {
   Activity,
+  Bot,
   CheckSquare,
   Cpu,
   Layers,
@@ -25,49 +26,38 @@ interface NavItem {
   icon: React.ComponentType<{ className?: string }>;
 }
 
+// MVP: the agent drives the loop; Verify & Edit is where people check its work.
 const NAV_ITEMS: NavItem[] = [
   {
-    href: "/analyze",
-    label: "Analyze",
-    kicker: "01 / STUDIO",
-    icon: ScanSearch,
-  },
-  {
-    href: "/logs",
-    label: "Test Logs",
-    kicker: "02 / HISTORY",
-    icon: ScrollText,
-  },
-  {
-    href: "/results",
-    label: "Results",
-    kicker: "03 / INSPECT",
-    icon: Layers,
-  },
-  {
-    href: "/auto-annotate",
-    label: "Auto-Annotate",
-    kicker: "04 / ROBOFLOW",
-    icon: Sparkles,
+    href: "/agent",
+    label: "CV-Engineer Agent",
+    kicker: "01 / MAIN",
+    icon: Bot,
   },
   {
     href: "/verify",
-    label: "Verify Auto-Annotation",
-    kicker: "05 / REVIEW",
+    label: "Verify & Edit",
+    kicker: "02 / REVIEW",
     icon: CheckSquare,
   },
-  {
-    href: "/annotate",
-    label: "Annotate Manually",
-    kicker: "06 / EDITOR",
-    icon: PenTool,
-  },
+];
+
+// Earlier workbench pages, still reachable but outside the MVP flow.
+const MORE_NAV_ITEMS: NavItem[] = [
+  { href: "/auto-annotate", label: "Auto-Annotate", kicker: "MANUAL RUN", icon: Sparkles },
+  { href: "/annotate", label: "Annotate Manually", kicker: "EDITOR", icon: PenTool },
+  { href: "/analyze", label: "Analyze", kicker: "VLM STUDIO", icon: ScanSearch },
+  { href: "/logs", label: "Test Logs", kicker: "HISTORY", icon: ScrollText },
+  { href: "/results", label: "Results", kicker: "INSPECT", icon: Layers },
 ];
 
 export function AppShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
+  // Full-bleed editor routes (no page padding, sidebar collapsed).
   const isAnnotateRoute =
-    pathname === "/annotate" || pathname.startsWith("/annotate/");
+    pathname === "/annotate" ||
+    pathname.startsWith("/annotate/") ||
+    pathname === "/verify/edit";
   const {
     runs,
     backendUrl,
@@ -142,13 +132,13 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           ? "UI Preview Mode"
           : "Local Preview";
 
-  const sidebarContent = (
-    <div className="flex h-full w-[264px] flex-col justify-between p-4">
-      <div className="space-y-6">
-        <div className="px-2 pt-1">
-          <p className="c1-kicker mb-2">NAVIGATION</p>
-          <nav aria-label="Main Navigation" className="space-y-1.5">
-            {NAV_ITEMS.map((item) => {
+  const moreOpen = MORE_NAV_ITEMS.some(
+    (item) => pathname === item.href || pathname.startsWith(`${item.href}/`)
+  );
+
+  const renderNav = (items: NavItem[]) => (
+    <>
+      {items.map((item) => {
               const Icon = item.icon;
               const isActive =
                 pathname === item.href ||
@@ -191,7 +181,25 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 </Link>
               );
             })}
+    </>
+  );
+
+  const sidebarContent = (
+    <div className="flex h-full w-[264px] flex-col justify-between p-4">
+      <div className="space-y-6">
+        <div className="px-2 pt-1">
+          <p className="c1-kicker mb-2">NAVIGATION</p>
+          <nav aria-label="Main Navigation" className="space-y-1.5">
+            {renderNav(NAV_ITEMS)}
           </nav>
+          <details className="mt-5" open={moreOpen}>
+            <summary className="c1-kicker cursor-pointer select-none px-1 hover:text-white">
+              MORE TOOLS
+            </summary>
+            <nav aria-label="More tools" className="mt-2 space-y-1.5 opacity-90">
+              {renderNav(MORE_NAV_ITEMS)}
+            </nav>
+          </details>
         </div>
 
         <div className="c1-inset p-3.5">

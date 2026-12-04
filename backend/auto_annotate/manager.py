@@ -198,6 +198,11 @@ class AutoAnnotateManager:
         while True:
             job_id = self._queue.get()
             try:
+                # Wait while a pipeline GPU step (training, eval, export, mining) holds the GPU.
+                from pipeline.tasks import gpu_busy
+
+                while gpu_busy():
+                    time.sleep(5)
                 self._execute_job(job_id)
             except Exception as exc:
                 job = aa_db.get_job(job_id)

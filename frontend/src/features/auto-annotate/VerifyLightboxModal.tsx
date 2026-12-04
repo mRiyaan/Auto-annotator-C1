@@ -9,6 +9,7 @@ import {
   Eye,
   EyeOff,
   Loader2,
+  PenTool,
   Trash2,
   X,
 } from "lucide-react";
@@ -41,6 +42,8 @@ interface VerifyLightboxModalProps {
     options?: { fromLightbox?: boolean }
   ) => Promise<void>;
   onUpdateDetections: (item: AutoItemRecord) => Promise<void>;
+  /** Open this frame in the full editor (boxes, polygons, Smart Select, AI find). */
+  onEdit?: (itemId: string) => void;
 }
 
 const REJECT_SHORTCUTS: {
@@ -69,6 +72,7 @@ export function VerifyLightboxModal({
   onNext,
   onReview,
   onUpdateDetections,
+  onEdit,
 }: VerifyLightboxModalProps) {
   const [showOverlay, setShowOverlay] = useState(true);
   const [highlightedClass, setHighlightedClass] = useState<string | null>(null);
@@ -110,6 +114,9 @@ export function VerifyLightboxModal({
       } else if (e.key === "ArrowRight") {
         e.preventDefault();
         onNext();
+      } else if (e.key.toLowerCase() === "e" && onEdit) {
+        e.preventDefault();
+        onEdit(item.id);
       } else if (e.key.toLowerCase() === "a") {
         e.preventDefault();
         void handleSetReview("accepted", null);
@@ -136,7 +143,7 @@ export function VerifyLightboxModal({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [handleSetReview, item.rejectReason, item.reviewStatus, onClose, onNext, onPrev]);
+  }, [handleSetReview, item.id, item.rejectReason, item.reviewStatus, onClose, onEdit, onNext, onPrev]);
 
   const handleDeleteSingleDet = async (detId: string) => {
     if (busy) return;
@@ -552,6 +559,18 @@ export function VerifyLightboxModal({
             >
               Auto-next: {autoAdvance ? "On" : "Off"}
             </button>
+
+            {onEdit && (
+              <button
+                type="button"
+                onClick={() => onEdit(item.id)}
+                title="Open this frame in the editor (E)"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[#F2853F]/55 bg-[#F2853F]/15 px-3 py-1.5 text-xs font-medium text-white hover:bg-[#F2853F]/25"
+              >
+                <PenTool className="h-3.5 w-3.5 text-[#F2853F]" />
+                Edit this frame (E)
+              </button>
+            )}
 
             <button
               type="button"
