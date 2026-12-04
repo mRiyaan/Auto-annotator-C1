@@ -110,4 +110,4 @@ Open **http://127.0.0.1:3000** in your browser. System prerequisites: **Python 3
   - [04 — Manual Annotator & Smart Select (`/annotate`)](./docs/04-manual-annotator-and-smart-select.md)
   - [05 — ViT Reference Bank, YOLOv8 Hand & AI Find](./docs/05-vit-reference-bank-and-ai-find.md)
   - [06 — Model Weights Inventory & Google Cloud Transfer](./docs/06-model-weights-and-transfer.md)
-  - [07 — CV-Engineer Agent (Claude Code backend, `/agent`)](./docs/07-claude-code-agent.md)
+  - [07 — CV-Engineer Agent (Claude Code, Antigravity or any MCP agent, `/agent`)](./docs/07-claude-code-agent.md)

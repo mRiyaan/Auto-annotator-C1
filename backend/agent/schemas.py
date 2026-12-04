@@ -10,7 +10,12 @@ TaskStatus = Literal[
 ]
 
 # Dashboard buttons map to these task kinds; "chat" is the free-form box.
-TaskKind = Literal["chat", "plan_annotation", "auto_annotate", "review", "pipeline"]
+# "external" is the activity of an outside agent connected over MCP.
+TaskKind = Literal["chat", "plan_annotation", "auto_annotate", "review", "pipeline", "external"]
+
+# Which agent drives the project. "claude-code" runs inside the backend; the
+# others connect to the MCP gateway (/mcp/projects/<id>) from their own app.
+AgentClient = Literal["claude-code", "antigravity", "claude-code-cli", "copilot", "other"]
 
 
 class AgentProjectCreate(BaseModel):
@@ -19,6 +24,7 @@ class AgentProjectCreate(BaseModel):
     classes: List[str] = Field(default_factory=list)
     roboflowWorkspace: str = ""
     roboflowProject: str = ""
+    agentClient: AgentClient = "claude-code"
 
 
 class AgentProjectUpdate(BaseModel):
@@ -27,6 +33,7 @@ class AgentProjectUpdate(BaseModel):
     classes: Optional[List[str]] = None
     roboflowWorkspace: Optional[str] = None
     roboflowProject: Optional[str] = None
+    agentClient: Optional[AgentClient] = None
 
 
 class AgentProject(AgentProjectCreate):
@@ -56,6 +63,15 @@ class AgentTask(BaseModel):
     errorMessage: Optional[str] = None
     costUsd: Optional[float] = None
     numTurns: Optional[int] = None
+    # Agent that ran the task: "claude-code" (built in) or the MCP client's name.
+    client: Optional[str] = None
+    lastActivityIso: Optional[str] = None
+
+
+class AgentPromptRequest(BaseModel):
+    kind: TaskKind = "chat"
+    message: str = ""
+    params: Dict[str, Any] = Field(default_factory=dict)
 
 
 class ApprovalDecision(BaseModel):
@@ -74,3 +90,21 @@ class AgentMemoryResponse(BaseModel):
     runs: List[Dict[str, Any]]
     whatWorked: str
     whatFailed: str
+
+
+class AccessTokenCreate(BaseModel):
+    name: str = Field(default="", max_length=80)
+    client: str = "antigravity"
+    # Empty: every project.
+    projectIds: List[str] = Field(default_factory=list)
+
+
+class AccessSettingsUpdate(BaseModel):
+    requireTokenLocal: Optional[bool] = None
+    publicBaseUrl: Optional[str] = Field(default=None, max_length=300)
+
+
+class AccessTest(BaseModel):
+    baseUrl: str
+    projectId: str
+    token: str = ""

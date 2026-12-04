@@ -5,7 +5,9 @@ description: Draft the project's label rule and class order before any annotatio
 
 # Writing the label rule
 
-1. Read the project goal and classes (CLAUDE.md), memory, and playbook §0.
+1. Read the project goal and classes (CLAUDE.md / AGENTS.md, or
+   `cv.get_project_context`), memory (`cv.read_memory`), and playbook §0
+   (`cv.read_playbook`).
 2. Work out **how the model output is used downstream** (zones, foot points,
    tracking, counting, alarms). The rule must keep that logic stable; e.g.
    partial boxes break foot points and create new track IDs.

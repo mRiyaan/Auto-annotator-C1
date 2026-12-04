@@ -5,13 +5,17 @@ import asyncio
 import json
 from typing import Any, AsyncGenerator, Dict, List
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
 
 from agent import store
 from agent.manager import TERMINAL, agent_manager
 from agent.schemas import (
     AgentMemoryResponse,
+    AgentPromptRequest,
+    AccessSettingsUpdate,
+    AccessTest,
+    AccessTokenCreate,
     AgentProject,
     AgentProjectCreate,
     AgentProjectUpdate,
@@ -97,6 +101,124 @@ def set_roboflow_key(project_id: str, body: Dict[str, str]) -> Dict[str, Any]:
     _project_or_404(project_id)
     agent_manager.set_api_key(project_id, body.get("apiKey", ""))
     return {"roboflowConnected": agent_manager.has_api_key(project_id)}
+
+
+@router.get("/projects/{project_id}/connection")
+def get_connection(project_id: str) -> Dict[str, Any]:
+    """MCP path, project folder and live sessions of outside agents
+    (Antigravity, Claude Code CLI, Copilot, ...) for this project."""
+    from agent.gateway import connection_info
+
+    project = _project_or_404(project_id)
+    if not (store.project_dir(project_id) / "AGENTS.md").exists():
+        # Projects made before the gateway: add AGENTS.md and .agents/skills/
+        # now, so the folder works when opened in Antigravity / Copilot.
+        store.refresh_workspace(project)
+    return connection_info(project_id)
+
+
+# ---- agent access (MCP tokens, addresses) -------------------------------------
+
+def _require_local(request: Request) -> None:
+    from agent import access
+
+    if not access.request_is_local(request.scope):
+        raise HTTPException(
+            status_code=403,
+            detail="Agent access can only be managed from the machine running the backend.",
+        )
+
+
+@router.get("/access")
+def get_access(request: Request) -> Dict[str, Any]:
+    """Addresses this backend is reachable at, token list and access settings."""
+    from agent import access
+
+    return access.overview(str(request.base_url), access.request_is_local(request.scope))
+
+
+@router.patch("/access/settings")
+def patch_access_settings(body: AccessSettingsUpdate, request: Request) -> Dict[str, Any]:
+    from agent import access
+
+    _require_local(request)
+    try:
+        return access.update_settings(body.model_dump(exclude_unset=True))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/access/tokens")
+def post_access_token(body: AccessTokenCreate, request: Request) -> Dict[str, Any]:
+    """Create an access token. The plain token is returned once and never stored."""
+    from agent import access
+
+    _require_local(request)
+    for pid in body.projectIds:
+        _project_or_404(pid)
+    return access.create_token(body.name, body.client, body.projectIds)
+
+
+@router.delete("/access/tokens/{token_id}")
+def delete_access_token(token_id: str, request: Request) -> Dict[str, Any]:
+    from agent import access
+
+    _require_local(request)
+    if not access.revoke_token(token_id):
+        raise HTTPException(status_code=404, detail="Token not found.")
+    return {"revoked": True}
+
+
+@router.post("/access/test")
+async def test_access(body: AccessTest, request: Request) -> Dict[str, Any]:
+    """Connect to the MCP URL the way an agent would and report what happens."""
+    import httpx
+
+    from agent import access
+
+    _require_local(request)
+    allowed = {c["url"] for c in access.base_url_candidates(str(request.base_url))}
+    base = body.baseUrl.rstrip("/")
+    if base not in allowed:
+        raise HTTPException(status_code=400, detail="Pick one of the listed addresses.")
+    _project_or_404(body.projectId)
+    url = f"{base}/mcp/projects/{body.projectId}"
+    headers = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
+    if body.token:
+        headers["Authorization"] = f"Bearer {body.token}"
+    payload = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+        "protocolVersion": "2025-06-18", "capabilities": {},
+        "clientInfo": {"name": "connection-test", "version": "1"}}}
+    try:
+        async with httpx.AsyncClient(timeout=8.0) as client:
+            res = await client.post(url, json=payload, headers=headers)
+            sid = res.headers.get("mcp-session-id")
+            if sid:
+                await client.delete(url, headers={**headers, "mcp-session-id": sid})
+    except httpx.ConnectError:
+        return {"ok": False, "status": None, "message": (
+            "Connection refused at this address. The backend listens only on "
+            f"{access.bind_info()['host']}; restart it with HOST=0.0.0.0 to accept other devices, "
+            "and allow the port in the firewall.")}
+    except httpx.HTTPError as exc:
+        return {"ok": False, "status": None, "message": f"Could not connect: {exc}"}
+    if res.status_code == 200:
+        return {"ok": True, "status": 200, "message": "Connected: the MCP server answered initialize."}
+    try:
+        msg = res.json().get("error") or res.text[:200]
+    except Exception:
+        msg = res.text[:200]
+    return {"ok": False, "status": res.status_code, "message": msg}
+
+
+@router.post("/projects/{project_id}/prompt")
+def get_prompt(project_id: str, body: AgentPromptRequest) -> Dict[str, Any]:
+    """A dashboard action as a prompt to paste into an outside agent."""
+    from agent.gateway import external_prompt
+
+    _project_or_404(project_id)
+    title, text = external_prompt(project_id, body.kind, body.message, body.params)
+    return {"title": title, "prompt": text}
 
 
 @router.get("/projects/{project_id}/memory", response_model=AgentMemoryResponse)

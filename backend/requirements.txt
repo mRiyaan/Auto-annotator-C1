@@ -30,6 +30,8 @@ einops>=0.8.0
 
 # Claude Code agent backend (headless Claude Code sessions)
 claude-agent-sdk>=0.2.189
+# MCP gateway for outside agents (Streamable HTTP server, mcp 2.x API)
+mcp>=2.3,<3
 
 # Apple Silicon MLX runtime (automatically skipped on Linux/Windows/NVIDIA)
 mlx>=0.32.4; sys_platform == "darwin" and platform_machine == "arm64"

@@ -11,7 +11,55 @@ export type AgentTaskKind =
   | "plan_annotation"
   | "auto_annotate"
   | "review"
-  | "pipeline";
+  | "pipeline"
+  | "external";
+
+/** Which agent drives a project. "claude-code" runs inside the backend; the
+ * others connect to the MCP gateway at /mcp/projects/<id>. */
+export type AgentClient =
+  | "claude-code"
+  | "antigravity"
+  | "claude-code-cli"
+  | "copilot"
+  | "other";
+
+export const AGENT_CLIENTS: {
+  id: AgentClient;
+  label: string;
+  hint: string;
+  builtIn: boolean;
+}[] = [
+  {
+    id: "claude-code",
+    label: "Claude Code",
+    hint: "Runs inside this backend. Buttons start tasks directly.",
+    builtIn: true,
+  },
+  {
+    id: "antigravity",
+    label: "Antigravity",
+    hint: "Google Antigravity connects to the cv MCP server.",
+    builtIn: false,
+  },
+  {
+    id: "claude-code-cli",
+    label: "Claude Code CLI",
+    hint: "Your own Claude Code terminal session connects over MCP.",
+    builtIn: false,
+  },
+  {
+    id: "copilot",
+    label: "Copilot",
+    hint: "GitHub Copilot agent mode in VS Code connects over MCP.",
+    builtIn: false,
+  },
+  {
+    id: "other",
+    label: "Other MCP agent",
+    hint: "Codex, Cursor, Gemini CLI or any Streamable HTTP MCP client.",
+    builtIn: false,
+  },
+];
 
 export interface AgentProject {
   id: string;
@@ -23,6 +71,7 @@ export interface AgentProject {
   createdAtIso: string;
   updatedAtIso: string;
   sessionId?: string | null;
+  agentClient?: AgentClient;
 }
 
 export interface AgentProjectInput {
@@ -31,6 +80,7 @@ export interface AgentProjectInput {
   classes: string[];
   roboflowWorkspace: string;
   roboflowProject: string;
+  agentClient?: AgentClient;
 }
 
 export interface AgentApproval {
@@ -61,6 +111,8 @@ export interface AgentTask {
   errorMessage?: string | null;
   costUsd?: number | null;
   numTurns?: number | null;
+  client?: string | null;
+  lastActivityIso?: string | null;
 }
 
 export interface AgentEvent {
@@ -203,7 +255,50 @@ export const agentApi = {
     }),
   streamUrl: (b: string, taskId: string) =>
     `${b}/api/v1/agent/tasks/${taskId}/stream`,
+  connection: (b: string, id: string) =>
+    req<AgentConnection>(b, `/projects/${id}/connection`),
+  access: (b: string) => req<AgentAccess>(b, "/access"),
+  createToken: (
+    b: string,
+    body: { name: string; client: AgentClient; projectIds: string[] }
+  ) =>
+    req<{ token: string; record: AccessToken }>(b, "/access/tokens", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  revokeToken: (b: string, id: string) =>
+    req<{ revoked: boolean }>(b, `/access/tokens/${id}`, { method: "DELETE" }),
+  updateAccessSettings: (b: string, body: Partial<AccessSettings>) =>
+    req<AccessSettings>(b, "/access/settings", {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    }),
+  testAccess: (b: string, body: { baseUrl: string; projectId: string; token: string }) =>
+    req<{ ok: boolean; status: number | null; message: string }>(b, "/access/test", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  prompt: (
+    b: string,
+    id: string,
+    body: { kind: AgentTaskKind; message?: string; params?: Record<string, unknown> }
+  ) =>
+    req<{ title: string; prompt: string }>(b, `/projects/${id}/prompt`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
 };
+
+/** Project part of an outside agent's connection (MCP gateway). */
+export interface AgentConnection {
+  mcpPath: string;
+  serverName: string;
+  projectFolder: string;
+  toolCount: number;
+  sessions: AgentTask[];
+  skills: { name: string; description: string }[];
+  playbookSections: string[];
+}
 
 // ---- data → model → edge pipeline ------------------------------------------
 
@@ -350,3 +445,40 @@ export const pipelineApi = {
   fileUrl: (b: string, id: string, rel: string) =>
     `${b}/api/v1/pipeline/projects/${id}/files/${rel.split("/").map(encodeURIComponent).join("/")}`,
 };
+
+// ---- agent access (MCP tokens, addresses) -----------------------------------
+
+export interface AccessToken {
+  id: string;
+  name: string;
+  client: AgentClient;
+  projects: string[];
+  prefix: string;
+  createdAtIso: string;
+  lastUsedIso?: string | null;
+  lastUsedFrom?: string | null;
+}
+
+export interface AccessSettings {
+  requireTokenLocal: boolean;
+  publicBaseUrl: string;
+}
+
+export interface AccessBaseUrl {
+  url: string;
+  label: string;
+  scope: "local" | "remote";
+  reachable: boolean;
+}
+
+export interface AgentAccess {
+  /** False when this page is opened from another device: view only. */
+  canManage: boolean;
+  settings: AccessSettings;
+  bind: { host: string; port: number; allInterfaces: boolean; localOnly: boolean };
+  hostname: string;
+  baseUrls: AccessBaseUrl[];
+  tokens: AccessToken[];
+  envTokenSet: boolean;
+  builtInAuth: string;
+}

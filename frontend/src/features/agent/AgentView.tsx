@@ -27,8 +27,10 @@ import {
 import { useWorkbench } from "@/lib/workbench-store";
 import { useAutoAnnotate } from "@/features/auto-annotate/store";
 import {
+  AGENT_CLIENTS,
   agentApi,
   TERMINAL_TASK_STATES,
+  type AgentClient,
   type AgentEvent,
   type AgentMemory,
   type AgentProject,
@@ -38,6 +40,7 @@ import {
   type AgentTaskKind,
 } from "./api";
 import { PipelinePanel } from "./PipelinePanel";
+import { AgentConnectPanel } from "./AgentConnectPanel";
 
 const LAST_PROJECT_KEY = "c1_agent_last_project_v1";
 
@@ -115,6 +118,7 @@ export function AgentView() {
   const [busy, setBusy] = useState(false);
   const [leftTab, setLeftTab] = useState<"pipeline" | "annotate" | "memory">("pipeline");
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
 
   const logEndRef = useRef<HTMLDivElement | null>(null);
   const esRef = useRef<EventSource | null>(null);
@@ -127,6 +131,9 @@ export function AgentView() {
     () => tasks.find((t) => t.id === taskId) ?? null,
     [tasks, taskId]
   );
+  const agentClient: AgentClient = project?.agentClient ?? "claude-code";
+  const external = agentClient !== "claude-code";
+  const clientLabel = AGENT_CLIENTS.find((c) => c.id === agentClient)?.label ?? "your agent";
   const isActive = !!activeTask && !TERMINAL_TASK_STATES.includes(activeTask.status);
   const anyActive = tasks.some((t) => !TERMINAL_TASK_STATES.includes(t.status));
   const recentJobs = aa.jobs.slice(0, 15);
@@ -298,6 +305,63 @@ export function AgentView() {
     }
   };
 
+  const selectClient = async (client: AgentClient) => {
+    if (!project || client === agentClient) return;
+    setError(null);
+    setNotice(null);
+    try {
+      const p = await agentApi.updateProject(backendUrl, project.id, { agentClient: client });
+      if (p.agentClient !== client) {
+        // An older backend drops the unknown field and keeps the old agent.
+        setError("Could not switch agents: The backend is running code from before the MCP gateway. Restart it (stop uvicorn and start it again from backend/), then reload this page.");
+        return;
+      }
+      setProjects((prev) => prev.map((x) => (x.id === p.id ? p : x)));
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  // A new external MCP session (e.g. Antigravity's first tool call) shows up
+  // in the task list and opens in the activity log.
+  const knownSessions = useRef<string>("");
+  const onSessions = useCallback(
+    (sessions: AgentTask[]) => {
+      const ids = sessions.map((s) => s.id).sort().join(",");
+      if (ids === knownSessions.current) return;
+      const fresh = sessions.find((s) => !knownSessions.current.split(",").includes(s.id));
+      knownSessions.current = ids;
+      if (!projectId) return;
+      void agentApi.listTasks(backendUrl, projectId).then((list) => {
+        setTasks(list);
+        if (fresh) setTaskId(fresh.id);
+      });
+    },
+    [backendUrl, projectId]
+  );
+
+  /** With an external agent, a dashboard action becomes a prompt to paste there. */
+  const copyPrompt = async (
+    kind: AgentTaskKind,
+    message: string,
+    params: Record<string, unknown>
+  ) => {
+    if (!project) return;
+    if (!roboflowConnected && aa.apiKey) {
+      // The cv tools use the key held by the backend; the agent never sees it.
+      const res = await agentApi.setRoboflowKey(backendUrl, project.id, aa.apiKey);
+      setRoboflowConnected(res.roboflowConnected);
+    }
+    const { title, prompt } = await agentApi.prompt(backendUrl, project.id, { kind, message, params });
+    try {
+      await navigator.clipboard.writeText(prompt);
+      setNotice(`“${title}” prompt copied. Paste it into ${clientLabel}; its activity shows up here.`);
+    } catch {
+      window.prompt(`Copy this prompt into ${clientLabel}:`, prompt);
+    }
+    if (kind === "chat") setChat("");
+  };
+
   const runTask = async (
     kind: AgentTaskKind,
     message = "",
@@ -306,6 +370,17 @@ export function AgentView() {
     if (!project) return;
     setBusy(true);
     setError(null);
+    setNotice(null);
+    if (external) {
+      try {
+        await copyPrompt(kind, message, params);
+      } catch (e) {
+        setError(e instanceof Error ? e.message : String(e));
+      } finally {
+        setBusy(false);
+      }
+      return;
+    }
     try {
       const task = await agentApi.createTask(backendUrl, project.id, {
         kind,
@@ -373,19 +448,19 @@ export function AgentView() {
   // ---- render -----------------------------------------------------------------
 
   const agentReady = !!status?.available;
-  const canRun = agentReady && !!project && !busy;
+  const canRun = (external || agentReady) && !!project && !busy;
 
   return (
     <div className="space-y-6">
       {/* Header */}
       <div className="flex flex-wrap items-end justify-between gap-4 border-b border-[#1E1E22] pb-5">
         <div>
-          <p className="c1-kicker">01 / CLAUDE CODE AGENT</p>
+          <p className="c1-kicker">01 / CV-ENGINEER AGENT · ANY MCP AGENT</p>
           <h1 className="mt-1.5 text-2xl font-semibold tracking-tight text-white">
             CV-Engineer Agent
           </h1>
           <p className="mt-1 max-w-3xl text-sm text-[#A1A1AA]">
-            A headless Claude Code session runs the vision pipeline for you, from video intake
+            Claude Code, Antigravity or any MCP agent runs the vision pipeline for you, from video intake
             and pre-labelling through dataset build, training, evaluation and edge export,
             following the project playbook. It links you to the frames to check in Verify
             &amp; Edit, and anything long or irreversible waits for your approval.
@@ -394,7 +469,7 @@ export function AgentView() {
         <div className="flex items-center gap-2.5">
           <span
             className={`inline-flex items-center gap-2 rounded-full border px-3 py-1.5 text-xs ${
-              agentReady
+              agentReady || external
                 ? "border-emerald-300/30 bg-emerald-300/10 text-emerald-300"
                 : "border-red-300/30 bg-red-300/10 text-red-300"
             }`}
@@ -402,7 +477,9 @@ export function AgentView() {
             <Bot className="h-3.5 w-3.5" />
             {statusError
               ? "Backend unreachable"
-              : agentReady
+              : external
+                ? `${clientLabel} · cv MCP server`
+                : agentReady
                 ? `Agent ready · ${status?.model}`
                 : status?.message ?? "Checking…"}
           </span>
@@ -423,6 +500,29 @@ export function AgentView() {
             <X className="h-4 w-4" />
           </button>
         </div>
+      )}
+
+      {notice && (
+        <div className="flex items-start justify-between gap-3 rounded-lg border border-emerald-300/30 bg-emerald-300/10 px-4 py-3 text-sm text-emerald-200">
+          <span className="flex items-start gap-2">
+            <Check className="mt-0.5 h-4 w-4 shrink-0" />
+            {notice}
+          </span>
+          <button type="button" onClick={() => setNotice(null)} aria-label="Dismiss">
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+      )}
+
+      {project && !creating && (
+        <AgentConnectPanel
+          backendUrl={backendUrl}
+          projectId={project.id}
+          client={agentClient}
+          builtInReady={agentReady}
+          onSelect={(c) => void selectClient(c)}
+          onSessions={onSessions}
+        />
       )}
 
       <div className="grid grid-cols-1 gap-6 xl:grid-cols-12">
@@ -863,8 +963,18 @@ export function AgentView() {
               ))}
               {isActive && activeTask?.status === "running" && (
                 <div className="flex items-center gap-2 text-xs text-[#8A8A8E]">
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  Agent is working…
+                  {activeTask.kind === "external" ? (
+                    <>
+                      <span className="h-2 w-2 rounded-full bg-emerald-400" />
+                      Connected over MCP. New tool calls from {activeTask.client ?? "the agent"} appear
+                      here; Stop ends this session in the log.
+                    </>
+                  ) : (
+                    <>
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      Agent is working…
+                    </>
+                  )}
                 </div>
               )}
               <div ref={logEndRef} />
@@ -890,9 +1000,11 @@ export function AgentView() {
                 }}
                 placeholder={
                   project
-                    ? anyActive
-                      ? "Queued after the running task…"
-                      : "Ask the agent something, or give it an instruction"
+                    ? external
+                      ? `Write an instruction: Send copies it as a prompt for ${clientLabel}`
+                      : anyActive
+                        ? "Queued after the running task…"
+                        : "Ask the agent something, or give it an instruction"
                     : "Create a project first"
                 }
                 disabled={!project}

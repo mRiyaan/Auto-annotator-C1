@@ -24,7 +24,8 @@ description: Decide which auto-annotated batches are clean enough to approve and
 5. **Record it.** Call `cv.record_run` with type `review`, the flag counts per
    reason, and a one-line lesson. If a pattern is durable (for example "OWLv2
    misses small helmets below 0.3"), add it to `memory/what-failed.md`, or to
-   `memory/what-worked.md` for something that worked.
+   `memory/what-worked.md` for something that worked (`cv.write_memory_note`
+   does this when you cannot edit the project folder).
 6. **Where reviewed frames go (playbook §4).** Accepted frames go into the next
    dataset build with their labels as final. Rejected frames are fixed in the
    editor (`show_page` page=edit, filter=rejected), then accepted. Flag

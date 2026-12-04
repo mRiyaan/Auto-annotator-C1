@@ -2,11 +2,14 @@
 
 Layout of storage/agent/projects/<project_id>/:
     project.json            project settings + Claude Code session id
-    CLAUDE.md               project context the agent reads on every task
+    CLAUDE.md               project context Claude Code reads on every task
+    AGENTS.md               the same context for other agents (Antigravity, Copilot, Codex, ...)
     memory/runs.jsonl       every annotation run / decision (append-only)
     memory/what-worked.md   best models, prompts, thresholds for this data
     memory/what-failed.md   weak classes, hard scenes, mistakes to avoid
-    .claude/skills/         CV-engineer skills (copied from agent/skills)
+    .claude/skills/         CV-engineer skills for Claude Code (copied from <repo>/.agents/skills)
+    .agents/skills/         the same skills in the agent-neutral location
+    knowledge/playbook.md   copy of KNOWLEDGE.md
     tasks/<task_id>.jsonl   event log of each agent task (for replay in the UI)
 """
 from __future__ import annotations
@@ -54,7 +57,11 @@ def _write_project(project: AgentProject) -> None:
     tmp.replace(path)
 
 
-def render_claude_md(project: AgentProject) -> str:
+# Where each agent family looks for workspace skills.
+SKILL_DIRS = (Path(".claude") / "skills", Path(".agents") / "skills")
+
+
+def render_claude_md(project: AgentProject, skills_dir: str = ".claude/skills") -> str:
     classes = ", ".join(project.classes) if project.classes else "(not set yet)"
     rf = (
         f"{project.roboflowWorkspace or '(default workspace)'} / {project.roboflowProject}"
@@ -85,7 +92,10 @@ The Roboflow API key is injected by the backend; never ask for it or print it.
 - Read `memory/what-worked.md`, `memory/what-failed.md` and the tail of
   `memory/runs.jsonl` before making a decision, so each round starts where the
   last one ended.
-- Use the skills in `.claude/skills/` for model choice and review decisions.
+- Use the skills in `{skills_dir}/` for model choice, review and pipeline
+  decisions. Without this folder open, the same files come from the MCP tools
+  `cv.get_project_context`, `cv.list_skills` / `cv.read_skill`, `cv.read_playbook`,
+  `cv.read_memory` and `cv.write_memory_note`.
 - Every GPU action goes through the `cv` tools (they use the backend's job
   queue). Never try to run models or shell commands yourself.
 - Approving a batch requires human approval; the dashboard asks the user.
@@ -142,7 +152,18 @@ def _init_workspace(project: AgentProject) -> None:
         )
     sync_skills(project.id)
     sync_knowledge(project.id)
+    write_context_files(project)
+
+
+def render_agents_md(project: AgentProject) -> str:
+    return render_claude_md(project, skills_dir=".agents/skills")
+
+
+def write_context_files(project: AgentProject) -> None:
+    """CLAUDE.md for Claude Code, AGENTS.md for every other agent."""
+    root = project_dir(project.id)
     (root / "CLAUDE.md").write_text(render_claude_md(project), encoding="utf-8")
+    (root / "AGENTS.md").write_text(render_agents_md(project), encoding="utf-8")
 
 
 def sync_knowledge(project_id: str) -> None:
@@ -154,28 +175,56 @@ def sync_knowledge(project_id: str) -> None:
 
 
 def refresh_workspace(project: AgentProject) -> None:
-    """Rewrite CLAUDE.md, refresh skills and the playbook before each task."""
+    """Rewrite CLAUDE.md / AGENTS.md, refresh skills and the playbook before each task."""
     sync_skills(project.id)
     sync_knowledge(project.id)
-    (project_dir(project.id) / "CLAUDE.md").write_text(
-        render_claude_md(project), encoding="utf-8"
-    )
+    write_context_files(project)
 
 
 def sync_skills(project_id: str) -> None:
     """Copy the bundled CV-engineer skills into the project.
 
+    They go to .claude/skills/ (Claude Code) and .agents/skills/ (Antigravity,
+    Copilot, Codex and other agents), with the same <name>/SKILL.md nesting.
     Bundled skills are refreshed on every call so projects pick up updates; the
-    agent cannot write to .claude/skills, and extra project-only skills are kept.
+    agent cannot write to these folders, and extra project-only skills are kept.
     """
-    dest_root = project_dir(project_id) / ".claude" / "skills"
-    dest_root.mkdir(parents=True, exist_ok=True)
     src_root = agent_config.SKILLS_TEMPLATE_DIR
     if not src_root.exists():
         return
-    for skill in src_root.iterdir():
-        if skill.is_dir():
-            shutil.copytree(skill, dest_root / skill.name, dirs_exist_ok=True)
+    for rel in SKILL_DIRS:
+        dest_root = project_dir(project_id) / rel
+        dest_root.mkdir(parents=True, exist_ok=True)
+        for skill in src_root.iterdir():
+            if skill.is_dir() and (skill / "SKILL.md").exists():
+                shutil.copytree(skill, dest_root / skill.name, dirs_exist_ok=True)
+
+
+def list_skills() -> List[Dict[str, str]]:
+    """Name + description of each bundled skill (from its SKILL.md front matter)."""
+    out: List[Dict[str, str]] = []
+    root = agent_config.SKILLS_TEMPLATE_DIR
+    if not root.exists():
+        return out
+    for skill_md in sorted(root.glob("*/SKILL.md")):
+        meta = {"name": skill_md.parent.name, "description": ""}
+        text = skill_md.read_text(encoding="utf-8")
+        if text.startswith("---"):
+            for line in text.split("---", 2)[1].splitlines():
+                key, _, value = line.partition(":")
+                if key.strip() in ("name", "description"):
+                    meta[key.strip()] = value.strip()
+        out.append(meta)
+    return out
+
+
+def read_skill(name: str) -> Optional[str]:
+    try:
+        validate_id(name)
+    except ValueError:
+        return None
+    path = agent_config.SKILLS_TEMPLATE_DIR / name / "SKILL.md"
+    return path.read_text(encoding="utf-8") if path.exists() else None
 
 
 def create_project(body: AgentProjectCreate) -> AgentProject:
@@ -222,9 +271,7 @@ def update_project(project_id: str, body: AgentProjectUpdate) -> Optional[AgentP
         changes = body.model_dump(exclude_unset=True)
         project = project.model_copy(update={**changes, "updatedAtIso": _now_iso()})
         _write_project(project)
-        (project_dir(project.id) / "CLAUDE.md").write_text(
-            render_claude_md(project), encoding="utf-8"
-        )
+        write_context_files(project)
     return project
 
 
@@ -301,6 +348,28 @@ def read_memory(project_id: str) -> Dict[str, Any]:
         "whatWorked": _read("what-worked.md"),
         "whatFailed": _read("what-failed.md"),
     }
+
+
+MEMORY_NOTE_FILES = {"what-worked": "what-worked.md", "what-failed": "what-failed.md"}
+
+
+def append_memory_note(project_id: str, which: str, text: str) -> str:
+    """Append a bullet to memory/what-worked.md or what-failed.md."""
+    name = MEMORY_NOTE_FILES.get(which)
+    if not name:
+        raise ValueError(f"file must be one of {sorted(MEMORY_NOTE_FILES)}")
+    text = " ".join(text.split())
+    if not text:
+        raise ValueError("text is empty")
+    path = project_dir(project_id) / "memory" / name
+    with _LOCK:
+        current = path.read_text(encoding="utf-8") if path.exists() else ""
+        if "Nothing recorded yet." in current:
+            current = current.replace("Nothing recorded yet.\n", "")
+        if current and not current.endswith("\n"):
+            current += "\n"
+        path.write_text(f"{current}- {_now_iso()[:10]}: {text}\n", encoding="utf-8")
+    return name
 
 
 # ---- task event logs -------------------------------------------------------

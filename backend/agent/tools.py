@@ -95,7 +95,23 @@ def build_cv_server(
     get_api_key: Callable[[], str],
     emit: Callable[[Dict[str, Any]], None],
 ):
-    """Build the in-process MCP server for one agent task."""
+    """Build the in-process MCP server for one built-in Claude Code task."""
+    return create_sdk_mcp_server(
+        SERVER_NAME, tools=build_cv_tools(project_id, get_api_key, emit)
+    )
+
+
+def build_cv_tools(
+    project_id: str,
+    get_api_key: Callable[[], str],
+    emit: Callable[[Dict[str, Any]], None],
+) -> List[Any]:
+    """The `cv` tools for one project, independent of the agent that calls them.
+
+    The built-in Claude Code runner wraps them in an in-process SDK server; the
+    MCP gateway (agent/gateway.py) serves the same objects over Streamable HTTP
+    to Antigravity, the Claude Code CLI, Copilot and any other MCP client.
+    """
     base = f"{agent_config.SELF_API_BASE}/api/v1/auto-annotate"
 
     async def _request(method: str, path: str, **kwargs: Any) -> Any:
@@ -464,17 +480,19 @@ def build_cv_server(
         review_flags, start_auto_annotate, control_job, approve_batch,
         show_page, record_run,
     ] + build_pipeline_tools(project_id, emit)
-    return create_sdk_mcp_server(SERVER_NAME, tools=tools)
+    return tools
+
+
+CORE_TOOL_NAMES = (
+    "list_models", "inspect_roboflow_project", "list_jobs", "get_job",
+    "wait_for_job", "review_flags", "start_auto_annotate", "control_job",
+    "approve_batch", "show_page", "record_run",
+)
 
 
 def tool_names() -> List[str]:
-    return [
-        f"mcp__{SERVER_NAME}__{n}" for n in (
-            "list_models", "inspect_roboflow_project", "list_jobs", "get_job",
-            "wait_for_job", "review_flags", "start_auto_annotate", "control_job",
-            "approve_batch", "show_page", "record_run", *PIPELINE_TOOL_NAMES,
-        )
-    ]
+    """Claude Code's fully qualified names (mcp__cv__<tool>) of the cv tools."""
+    return [f"mcp__{SERVER_NAME}__{n}" for n in (*CORE_TOOL_NAMES, *PIPELINE_TOOL_NAMES)]
 
 
 def approval_summary(tool_name: str, tool_input: Dict[str, Any]) -> Optional[str]:

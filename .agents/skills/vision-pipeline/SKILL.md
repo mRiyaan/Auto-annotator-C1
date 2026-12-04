@@ -5,7 +5,8 @@ description: The project's data → model → edge loop from knowledge/playbook.
 
 # Running the vision pipeline
 
-Source of truth: `knowledge/playbook.md`. Each loop is one model version
+Source of truth: `knowledge/playbook.md` (or `cv.read_playbook` when the
+project folder is not open). Each loop is one model version
 (`set_vN` → `run_vN` → `model_vN`).
 
 1. **Start with `cv.pipeline_status`.** It returns each stage's state and the

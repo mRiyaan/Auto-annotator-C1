@@ -9,6 +9,7 @@ description: Pick the auto-annotation model, prompt, output mode and confidence 
    and the last ~20 lines of `memory/runs.jsonl`. If a model + prompt already
    worked for these classes, reuse it unless the user asks otherwise; if it
    failed on a class, change something (model, prompt wording, threshold).
+   Outside the project folder, `cv.read_memory` returns the same files.
 2. **List what is available.** Call `cv.list_models` and only choose a model
    whose `available` is true.
 3. **Match the model to the task.**

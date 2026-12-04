@@ -213,6 +213,8 @@ class AgentManager:
         self._project_locks: Dict[str, asyncio.Lock] = {}
         self._approvals: Dict[str, Dict[str, Any]] = {}
         self._api_keys: Dict[str, str] = {}
+        # "<project>:<mcp session>" -> external task id
+        self._external: Dict[str, str] = {}
         self._load_history()
 
     # ---- availability -----------------------------------------------------
@@ -248,7 +250,11 @@ class AgentManager:
                 task = AgentTask.model_validate_json(meta.read_text(encoding="utf-8"))
             except Exception:
                 continue
-            if task.status not in TERMINAL:
+            if task.status not in TERMINAL and task.kind == "external":
+                task.status = "completed"
+                task.finishedAtIso = task.finishedAtIso or task.lastActivityIso or _now_iso()
+                self._save_meta(task)
+            elif task.status not in TERMINAL:
                 task.status = "failed"
                 task.errorMessage = "Interrupted by a backend restart."
                 task.finishedAtIso = task.finishedAtIso or _now_iso()
@@ -285,6 +291,9 @@ class AgentManager:
 
     def clear_history(self, project_id: str, include_memory: bool) -> int:
         """Delete a project's task history and reset its Claude Code session."""
+        for t in self.external_sessions(project_id):
+            if t.status != "waiting_approval":
+                self.end_external(t, "Session closed: history cleared.")
         tasks = [t for t in self._tasks.values() if t.projectId == project_id]
         if any(t.status not in TERMINAL for t in tasks):
             raise RuntimeError("Stop the running agent task before clearing history.")
@@ -352,6 +361,7 @@ class AgentManager:
             kind=body.kind,
             title=title,
             createdAtIso=_now_iso(),
+            client="claude-code",
         )
         self._tasks[task.id] = task
         self._events[task.id] = []
@@ -368,6 +378,9 @@ class AgentManager:
         if not task:
             return None
         if task.status in TERMINAL:
+            return task
+        if task.kind == "external":
+            self.end_external(task, "Disconnected from the dashboard.", status="cancelled")
             return task
         client = self._clients.get(task_id)
         if client is not None:
@@ -416,49 +429,11 @@ class AgentManager:
                     message="You may only edit memory/ files and CLAUDE.md in this project."
                 )
 
-            summary = approval_summary(tool_name, tool_input)
-            if summary is None:
+            if approval_summary(tool_name, tool_input) is None:
                 return PermissionResultDeny(
                     message=f"{tool_name} is not available in the dashboard agent."
                 )
-
-            approval_id = f"ap-{uuid.uuid4().hex[:8]}"
-            fut: asyncio.Future = asyncio.get_running_loop().create_future()
-            self._approvals[approval_id] = {
-                "approvalId": approval_id,
-                "taskId": task.id,
-                "projectId": task.projectId,
-                "tool": tool_name,
-                "label": APPROVAL_TOOLS[tool_name],
-                "summary": summary,
-                "input": tool_input,
-                "createdAtIso": _now_iso(),
-                "future": fut,
-            }
-            self._set_status(task, "waiting_approval")
-            self._emit(task, {
-                "type": "approval_required",
-                "approvalId": approval_id,
-                "tool": tool_name,
-                "summary": summary,
-                "input": tool_input,
-            })
-            try:
-                approve, note = await asyncio.wait_for(
-                    fut, timeout=agent_config.AGENT_APPROVAL_TIMEOUT_SEC
-                )
-            except asyncio.TimeoutError:
-                approve, note = False, "No response in time."
-            finally:
-                self._approvals.pop(approval_id, None)
-            self._emit(task, {
-                "type": "approval_resolved",
-                "approvalId": approval_id,
-                "approved": approve,
-                "text": note,
-            })
-            if task.status == "waiting_approval":
-                self._set_status(task, "running")
+            approve, note = await self.request_approval(task, tool_name, tool_input)
             if approve:
                 return PermissionResultAllow()
             return PermissionResultDeny(
@@ -467,12 +442,136 @@ class AgentManager:
 
         return gate
 
+    async def request_approval(
+        self, task: AgentTask, tool_name: str, tool_input: Dict[str, Any]
+    ) -> tuple[bool, str]:
+        """Ask the person in the dashboard to approve a tool call; wait for the click.
+
+        Used by the built-in Claude Code gate and by the MCP gateway, so every
+        agent goes through the same Approve / Decline card. `tool_name` is the
+        fully qualified mcp__cv__<tool> name.
+        """
+        summary = approval_summary(tool_name, tool_input) or tool_name
+        approval_id = f"ap-{uuid.uuid4().hex[:8]}"
+        fut: asyncio.Future = asyncio.get_running_loop().create_future()
+        self._approvals[approval_id] = {
+            "approvalId": approval_id,
+            "taskId": task.id,
+            "projectId": task.projectId,
+            "tool": tool_name,
+            "label": APPROVAL_TOOLS.get(tool_name, tool_name),
+            "summary": summary,
+            "input": tool_input,
+            "createdAtIso": _now_iso(),
+            "future": fut,
+        }
+        self._set_status(task, "waiting_approval")
+        self._emit(task, {
+            "type": "approval_required",
+            "approvalId": approval_id,
+            "tool": tool_name,
+            "summary": summary,
+            "input": tool_input,
+        })
+        try:
+            approve, note = await asyncio.wait_for(
+                fut, timeout=agent_config.AGENT_APPROVAL_TIMEOUT_SEC
+            )
+        except asyncio.TimeoutError:
+            approve, note = False, "No response in time."
+        except asyncio.CancelledError:
+            approve, note = False, "The session ended."
+        finally:
+            self._approvals.pop(approval_id, None)
+        self._emit(task, {
+            "type": "approval_resolved",
+            "approvalId": approval_id,
+            "approved": approve,
+            "text": note,
+        })
+        if task.status == "waiting_approval":
+            self._set_status(task, "running")
+        return approve, note
+
+    # ---- external agents (MCP gateway) -------------------------------------
+
+    def api_key_for(self, project_id: str) -> str:
+        return self._api_keys.get(project_id) or agent_config.ROBOFLOW_API_KEY
+
+    def emit(self, task: AgentTask, event: Dict[str, Any]) -> None:
+        self._emit(task, event)
+
+    def external_session(self, project_id: str, client: str, session_key: str) -> AgentTask:
+        """The activity-log task for one connected MCP client session.
+
+        Each MCP session (Antigravity, Claude Code CLI, Copilot, ...) gets one
+        task of kind "external" so its tool calls, approvals and results show in
+        the Agent page like a built-in task. A session that was idle longer than
+        AGENT_EXTERNAL_IDLE_SEC is closed and a new one starts.
+        """
+        self.close_idle_external(project_id)
+        key = f"{project_id}:{session_key}"
+        task_id = self._external.get(key)
+        task = self._tasks.get(task_id) if task_id else None
+        if task is not None and task.status not in TERMINAL:
+            task.lastActivityIso = _now_iso()
+            return task
+        label = client or "MCP agent"
+        task = AgentTask(
+            id=f"x-{datetime.now().strftime('%m%d-%H%M%S')}-{uuid.uuid4().hex[:4]}",
+            projectId=project_id,
+            kind="external",
+            title=f"{label} session",
+            createdAtIso=_now_iso(),
+            client=label,
+            lastActivityIso=_now_iso(),
+        )
+        self._tasks[task.id] = task
+        self._events[task.id] = []
+        self._external[key] = task.id
+        self._save_meta(task)
+        self._emit(task, {"type": "info", "text": f"{label} connected over MCP."})
+        self._set_status(task, "running")
+        return task
+
+    def close_idle_external(self, project_id: Optional[str] = None) -> None:
+        limit = agent_config.AGENT_EXTERNAL_IDLE_SEC
+        now = datetime.now(timezone.utc)
+        for task in list(self._tasks.values()):
+            if task.kind != "external" or task.status in TERMINAL:
+                continue
+            if project_id and task.projectId != project_id:
+                continue
+            if task.status == "waiting_approval":
+                continue
+            try:
+                last = datetime.fromisoformat(task.lastActivityIso or task.createdAtIso)
+            except ValueError:
+                last = now
+            if (now - last).total_seconds() > limit:
+                self.end_external(task, "Session idle; closed.")
+
+    def end_external(self, task: AgentTask, note: str, status: str = "completed") -> None:
+        for aid in [a for a, v in self._approvals.items() if v["taskId"] == task.id]:
+            entry = self._approvals.pop(aid)
+            if not entry["future"].done():
+                entry["future"].set_result((False, note))
+        self._emit(task, {"type": "info", "text": note})
+        self._set_status(task, status)
+
+    def external_sessions(self, project_id: str) -> List[AgentTask]:
+        self.close_idle_external(project_id)
+        return [
+            t for t in self.list_tasks(project_id)
+            if t.kind == "external" and t.status not in TERMINAL
+        ]
+
     # ---- runner -----------------------------------------------------------
 
     def _options(self, task: AgentTask, resume: Optional[str]) -> "ClaudeAgentOptions":
         cv_server = build_cv_server(
             task.projectId,
-            get_api_key=lambda: self._api_keys.get(task.projectId) or agent_config.ROBOFLOW_API_KEY,
+            get_api_key=lambda: self.api_key_for(task.projectId),
             emit=lambda ev: self._emit(task, ev),
         )
         read_only_cv = [n for n in tool_names() if n not in APPROVAL_TOOLS]

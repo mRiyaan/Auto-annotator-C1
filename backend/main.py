@@ -18,6 +18,8 @@ from auto_annotate.manager import auto_annotate_manager
 from auto_annotate.pytorch_engine import pytorch_engine
 from auto_annotate.router import router as auto_annotate_router
 from agent.router import router as agent_router
+from agent import access as agent_access
+from agent import gateway as agent_gateway
 from pipeline.router import router as pipeline_router
 
 import config
@@ -53,8 +55,11 @@ SERVER_BOOT_ID = uuid.uuid4().hex
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     db.init_db()
+    agent_access.install_log_redaction()
     try:
-        yield
+        # MCP gateway sessions (Antigravity, Claude Code CLI, Copilot, ...).
+        async with agent_gateway.lifespan():
+            yield
     finally:
         auto_annotate_manager.clear_memory_cache()
         pytorch_engine.reset_visual_query()
@@ -77,6 +82,8 @@ app.add_middleware(
 app.include_router(auto_annotate_router)
 app.include_router(agent_router)
 app.include_router(pipeline_router)
+# Agent-agnostic MCP endpoint for the cv tools: /mcp/projects/<project_id>
+app.mount("/mcp", agent_gateway.asgi_app)
 
 
 def _safe_filename(name: Optional[str], fallback: str) -> str:
