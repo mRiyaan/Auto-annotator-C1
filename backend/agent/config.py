@@ -8,6 +8,8 @@ import config as base_config
 
 AGENT_PACKAGE_DIR = Path(__file__).resolve().parent
 SKILLS_TEMPLATE_DIR = AGENT_PACKAGE_DIR / "skills"
+# The vision pipeline playbook (repo root); copied into each project as knowledge/playbook.md.
+KNOWLEDGE_FILE = Path(os.getenv("AGENT_KNOWLEDGE_FILE", str(Path(__file__).resolve().parents[2] / "KNOWLEDGE.md")))
 
 AGENT_STORAGE_DIR = base_config.STORAGE_DIR / "agent"
 AGENT_PROJECTS_DIR = AGENT_STORAGE_DIR / "projects"
@@ -17,7 +19,7 @@ AGENT_PROJECTS_DIR.mkdir(parents=True, exist_ok=True)
 AGENT_MODEL = os.getenv("CLAUDE_AGENT_MODEL", "claude-opus-5-5").strip()
 
 # Safety limits per task.
-AGENT_MAX_TURNS = int(os.getenv("CLAUDE_AGENT_MAX_TURNS", "40"))
+AGENT_MAX_TURNS = int(os.getenv("CLAUDE_AGENT_MAX_TURNS", "60"))
 AGENT_MAX_BUDGET_USD = float(os.getenv("CLAUDE_AGENT_MAX_BUDGET_USD", "5.0"))
 
 # How long a pending approval waits for a human before it is denied.

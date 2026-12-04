@@ -10,7 +10,7 @@ TaskStatus = Literal[
 ]
 
 # Dashboard buttons map to these task kinds; "chat" is the free-form box.
-TaskKind = Literal["chat", "plan_annotation", "auto_annotate", "review"]
+TaskKind = Literal["chat", "plan_annotation", "auto_annotate", "review", "pipeline"]
 
 
 class AgentProjectCreate(BaseModel):

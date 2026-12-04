@@ -42,6 +42,40 @@ pages are under **More tools**.
   resumes it, so the agent remembers earlier tasks. If the session is lost it
   starts a fresh one; the memory files still carry the history.
 
+## Data → model → edge pipeline (Pipeline tab)
+
+The agent runs the workflow from [`KNOWLEDGE.md`](../KNOWLEDGE.md) (copied into
+every project as `knowledge/playbook.md` before each task, together with the
+`vision-pipeline`, `write-label-rule`, `build-dataset`, `train-and-evaluate` and
+`edge-export` skills). The **Pipeline** tab on the Agent page shows each stage's
+state, its results and a button that runs it as an agent task; **Do the next
+step** runs whatever is next.
+
+| Stage | What runs (backend `pipeline/`) | Approval |
+|---|---|---|
+| Label rule | Rule + fixed class order, written into CLAUDE.md | yes |
+| Video intake | ffprobe inventory, quick hash, broken / duplicate flags, contact sheet, `clip_review.json` (keep / exclude / eval only), hold-out clips | |
+| Frames | Sample at N fps, dHash thinning (>10 bits), dark-frame skip, frame index + ledger | |
+| Pre-label | An auto-annotate job made of unused local frames → shows up in Verify & Edit | |
+| Verify & fix | Existing Verify grid and editor | batch approval |
+| Dataset | `set_vN`: accepted frames only, YOLO labels by class name, split by clip / 10-min window / batch, hold-out clips → test, train frames within 10 dHash bits of val/test dropped, per-source val yamls, `index.csv`, ledger copy | |
+| Train | Ultralytics YOLO in a detached worker (pid, log, `save_period`, resume); fine-tune from the current best (AdamW 1e-4, freeze 10) or COCO yolov8s | yes |
+| Evaluate | At the deployed conf / NMS IoU: mAP, P/R/F1, per class / source / clip, threshold sweep, FP/FN buckets, error contact sheet, comparison with the current best | promote: yes |
+| Edge export | ONNX (opset 11, simplified, fixed size, batch 1) + ONNX≈.pt check, `classes.txt`, Hailo `.alls`, `compile.sh` (parse → HAR → compile, resumable), `emu_check.py`, `deploy.sh` (md5, parse-hef, backup, health check, rollback) | calibration set: yes |
+| Mine failures | Weak detections, track gaps and count flips on unused frames → next pre-label round | |
+
+- GPU steps run one at a time in `python -m pipeline.worker`; the auto-annotate
+  queue waits while one runs. A backend restart re-attaches to a running
+  training worker.
+- Every data operation is appended to `CLEANUP_LOG.md`; nothing is deleted.
+- Files live in `PIPELINE_DATA_DIR/<project>/` (default
+  `backend/storage/pipeline/`): `inventory/`, `data/frames/`, `sets/set_vN/`,
+  `runs/run_vN/`, `exports/model_vN/`, `mining/`, `ledger/`. Point
+  `PIPELINE_DATA_DIR` at bulk storage; video is read only from
+  `PIPELINE_VIDEO_ROOTS` (default: your home folder).
+- The Hailo SDK is not installed here, so compile / deploy are generated scripts
+  the user runs on the compile host; the agent never touches a device.
+
 ## Project folder (`backend/storage/agent/projects/<id>/`)
 
 | Path | Contents |
@@ -49,7 +83,8 @@ pages are under **More tools**.
 | `CLAUDE.md` | Goal, target classes, Roboflow link, working rules (regenerated on save) |
 | `memory/runs.jsonl` | Every run, review and decision (append-only) |
 | `memory/what-worked.md` / `what-failed.md` | Durable lessons the agent writes |
-| `.claude/skills/` | CV-engineer skills, copied from `backend/agent/skills/` on create |
+| `.claude/skills/` | CV-engineer skills, refreshed from `backend/agent/skills/` before every task |
+| `knowledge/playbook.md` | Copy of `KNOWLEDGE.md`, refreshed before every task |
 | `tasks/<task>.json` / `.jsonl` | Task metadata and full event log |
 
 ## Using it
@@ -81,13 +116,17 @@ pages are under **More tools**.
 | Variable | Default | |
 |---|---|---|
 | `CLAUDE_AGENT_MODEL` | `claude-opus-5-5` | Model for agent sessions |
-| `CLAUDE_AGENT_MAX_TURNS` | `40` | Turn limit per task |
+| `CLAUDE_AGENT_MAX_TURNS` | `60` | Turn limit per task |
 | `CLAUDE_AGENT_MAX_BUDGET_USD` | `5.0` | Cost limit per task |
 | `CLAUDE_AGENT_APPROVAL_TIMEOUT_SEC` | `1800` | Unanswered approvals are declined after this |
 | `ROBOFLOW_API_KEY` | unset | Optional server-side key |
 | `ANTHROPIC_API_KEY` | unset | Use for shared/team deployments; otherwise the machine's Claude Code login is used |
+| `PIPELINE_DATA_DIR` | `backend/storage/pipeline` | Frames, sets, runs, exports |
+| `PIPELINE_VIDEO_ROOTS` | home folder | Where raw video may be read from |
+| `PIPELINE_DEPLOY_CONF` / `_IOU` / `PIPELINE_IMGSZ` | `0.35` / `0.45` / `640` | Defaults for the deployed config (editable per project) |
 
-## Not built yet (next steps from the concept doc)
+## Not built yet
 
-Train / evaluate tools (ultralytics), failure mining, one-click rework rounds,
-dataset-split and training-config skills, and the Train / Results screens.
+Side-by-side comparison videos, CLIP-based slice evaluation, on-device HEF vs
+`.pt` comparison, and the multi-reviewer assignment from the playbook's verify
+page (§4).

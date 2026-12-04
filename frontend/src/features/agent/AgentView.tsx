@@ -10,6 +10,7 @@ import {
   CircleAlert,
   ClipboardCheck,
   ExternalLink,
+  FileText,
   Loader2,
   Plus,
   RefreshCw,
@@ -36,6 +37,7 @@ import {
   type AgentTask,
   type AgentTaskKind,
 } from "./api";
+import { PipelinePanel } from "./PipelinePanel";
 
 const LAST_PROJECT_KEY = "c1_agent_last_project_v1";
 
@@ -111,6 +113,7 @@ export function AgentView() {
   const [fetchScope, setFetchScope] = useState("unannotated");
   const [jobId, setJobId] = useState("");
   const [busy, setBusy] = useState(false);
+  const [leftTab, setLeftTab] = useState<"pipeline" | "annotate" | "memory">("pipeline");
   const [error, setError] = useState<string | null>(null);
 
   const logEndRef = useRef<HTMLDivElement | null>(null);
@@ -382,10 +385,10 @@ export function AgentView() {
             CV-Engineer Agent
           </h1>
           <p className="mt-1 max-w-3xl text-sm text-[#A1A1AA]">
-            A headless Claude Code session runs each action for you: it picks the model,
-            starts auto-annotation, reviews the results and records what worked, then
-            links you to the frames to check in Verify &amp; Edit. Approving a batch always
-            waits for your click.
+            A headless Claude Code session runs the vision pipeline for you, from video intake
+            and pre-labelling through dataset build, training, evaluation and edge export,
+            following the project playbook. It links you to the frames to check in Verify
+            &amp; Edit, and anything long or irreversible waits for your approval.
           </p>
         </div>
         <div className="flex items-center gap-2.5">
@@ -612,8 +615,42 @@ export function AgentView() {
             </section>
           )}
 
-          {/* Actions */}
+          {/* Left tabs */}
           {project && !creating && (
+            <div className="flex gap-1 rounded-full border border-[#1E1E22] bg-[#0D0D10] p-1">
+              {(
+                [
+                  ["pipeline", "Pipeline"],
+                  ["annotate", "Annotate"],
+                  ["memory", "Memory"],
+                ] as const
+              ).map(([key, label]) => (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => setLeftTab(key)}
+                  className={`flex-1 rounded-full px-3 py-1.5 text-xs font-medium transition-colors ${
+                    leftTab === key ? "bg-[#F2853F]/15 text-[#F2853F]" : "text-[#8A8A8E] hover:text-white"
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {/* Pipeline (KNOWLEDGE.md) */}
+          {project && !creating && leftTab === "pipeline" && (
+            <PipelinePanel
+              backendUrl={backendUrl}
+              projectId={project.id}
+              canRun={canRun}
+              onRunStep={(step, params = {}) => void runTask("pipeline", "", { step, ...params })}
+            />
+          )}
+
+          {/* Actions */}
+          {project && !creating && leftTab === "annotate" && (
             <section className="c1-card space-y-4 p-5">
               <p className="c1-kicker">Agent actions</p>
 
@@ -695,7 +732,7 @@ export function AgentView() {
           )}
 
           {/* Memory */}
-          {project && !creating && memory && (
+          {project && !creating && memory && leftTab === "memory" && (
             <section className="c1-card p-5">
               <div className="mb-3 flex items-center justify-between">
                 <p className="c1-kicker">Project memory</p>
@@ -975,6 +1012,23 @@ function EventRow({
       );
     case "page":
       if (!ev.url) return null;
+      if (ev.page === "file") {
+        return (
+          <div className="ml-7 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[#303035] bg-[#141416] px-4 py-3">
+            <div className="min-w-0">
+              <p className="flex items-center gap-2 text-sm font-medium text-white">
+                <FileText className="h-4 w-4 text-[#F2853F]" />
+                {ev.label}
+              </p>
+              {ev.text && <p className="mt-0.5 text-xs text-[#A1A1AA]">{ev.text}</p>}
+            </div>
+            <a href={ev.url} target="_blank" rel="noreferrer" className={BTN}>
+              Open file
+              <ExternalLink className="h-3.5 w-3.5" />
+            </a>
+          </div>
+        );
+      }
       return (
         <div className="ml-7 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[#F2853F]/35 bg-[#F2853F]/[0.06] px-4 py-3">
           <div className="min-w-0">
@@ -995,6 +1049,7 @@ function EventRow({
         </div>
       );
     case "progress":
+    case "pipeline":
     case "job":
     case "memory":
     case "info":

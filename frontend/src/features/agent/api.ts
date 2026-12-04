@@ -10,7 +10,8 @@ export type AgentTaskKind =
   | "chat"
   | "plan_annotation"
   | "auto_annotate"
-  | "review";
+  | "review"
+  | "pipeline";
 
 export interface AgentProject {
   id: string;
@@ -77,6 +78,7 @@ export interface AgentEvent {
     | "progress"
     | "job"
     | "page"
+    | "pipeline"
     | "memory"
     | "info"
     | "result"
@@ -92,7 +94,7 @@ export interface AgentEvent {
   approved?: boolean;
   summary?: string;
   jobId?: string;
-  page?: "verify" | "edit";
+  page?: "verify" | "edit" | "file";
   url?: string;
   label?: string;
 }
@@ -201,4 +203,150 @@ export const agentApi = {
     }),
   streamUrl: (b: string, taskId: string) =>
     `${b}/api/v1/agent/tasks/${taskId}/stream`,
+};
+
+// ---- data → model → edge pipeline ------------------------------------------
+
+export type PipelineStageState = "done" | "next" | "running" | "todo";
+
+export interface PipelineStage {
+  key: string;
+  label: string;
+  help: string;
+  state: PipelineStageState;
+  done: boolean;
+  skipped?: boolean;
+  detail: string;
+}
+
+export interface PipelineClip {
+  clipId: string;
+  camera?: string;
+  durationSec?: number;
+  width?: number;
+  height?: number;
+  fps?: number;
+  problem?: string | null;
+  duplicateOf?: string | null;
+  thumb?: string | null;
+  decision: "keep" | "exclude" | "pending" | "eval_only";
+  reason: string;
+  holdout: boolean;
+  framesExtracted: number;
+}
+
+export interface PipelineTask {
+  id: string;
+  kind: string;
+  status: string;
+  progress: number;
+  stage: string;
+  error?: string | null;
+  params?: Record<string, unknown>;
+  result?: Record<string, unknown> | null;
+  live?: Record<string, number>;
+  createdAtIso: string;
+}
+
+export interface PipelineSet {
+  name: string;
+  version: number;
+  frames: Record<string, number>;
+  boxes: Record<string, Record<string, number>>;
+  leaksRemoved: number;
+  warnings: string[];
+  createdAtIso: string;
+}
+
+export interface PipelineEval {
+  name: string;
+  overall?: Record<string, number>;
+  delta?: Record<string, number> | null;
+  beatsBaseline?: boolean | null;
+  regressions?: string[] | null;
+  bestF1Threshold?: Record<string, number> | null;
+  errorSheet?: string | null;
+}
+
+export interface PipelineRun {
+  name: string;
+  set?: string;
+  baseModel?: string;
+  fineTune?: boolean;
+  hasBest: boolean;
+  isCurrentBest: boolean;
+  metrics: Record<string, number | string>;
+  evals: PipelineEval[];
+}
+
+export interface PipelineExport {
+  name: string;
+  onnx?: string | null;
+  agreement?: number | null;
+  agreementOk?: boolean | null;
+  calibration: string[];
+  files: string[];
+  hef: boolean;
+}
+
+export interface PipelineMeta {
+  labelRule: string;
+  classOrder: string[];
+  holdoutClips: string[];
+  deployConf: number;
+  deployIou: number;
+  imgsz: number;
+  currentBestRun?: string | null;
+}
+
+export interface PipelineStatus {
+  projectId: string;
+  dataDir: string;
+  meta: PipelineMeta;
+  stages: PipelineStage[];
+  next: string | null;
+  clips: PipelineClip[];
+  frames: { total: number; used: number; unused: number; clips: number };
+  verify: { jobs: number; accepted: number; rejected: number; pending: number; total: number; jobIds: string[] };
+  sets: PipelineSet[];
+  runs: PipelineRun[];
+  exports: PipelineExport[];
+  mined: number;
+  tasks: PipelineTask[];
+  contactSheet?: string | null;
+}
+
+async function preq<T>(baseUrl: string, path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(`${baseUrl}/api/v1/pipeline${path}`, {
+    ...init,
+    headers: { ...(init?.body ? { "Content-Type": "application/json" } : {}), ...(init?.headers ?? {}) },
+  });
+  if (!res.ok) {
+    let detail = `${res.status} ${res.statusText}`;
+    try {
+      const body = await res.json();
+      if (body?.detail) detail = String(body.detail);
+    } catch {
+      /* keep status text */
+    }
+    throw new Error(detail);
+  }
+  return (await res.json()) as T;
+}
+
+export const pipelineApi = {
+  status: (b: string, id: string) => preq<PipelineStatus>(b, `/projects/${id}/status`),
+  updateSettings: (b: string, id: string, body: Partial<PipelineMeta>) =>
+    preq<PipelineMeta>(b, `/projects/${id}/settings`, { method: "PATCH", body: JSON.stringify(body) }),
+  reviewClips: (b: string, id: string, clipIds: string[], decision: string, reason = "set in dashboard") =>
+    preq(b, `/projects/${id}/clips/review`, {
+      method: "POST",
+      body: JSON.stringify({ clipIds, decision, reason }),
+    }),
+  setHoldout: (b: string, id: string, clipIds: string[], holdout: boolean) =>
+    preq(b, `/projects/${id}/clips/holdout`, { method: "POST", body: JSON.stringify({ clipIds, holdout }) }),
+  cancelTask: (b: string, id: string, taskId: string) =>
+    preq(b, `/projects/${id}/tasks/${taskId}/cancel`, { method: "POST" }),
+  fileUrl: (b: string, id: string, rel: string) =>
+    `${b}/api/v1/pipeline/projects/${id}/files/${rel.split("/").map(encodeURIComponent).join("/")}`,
 };

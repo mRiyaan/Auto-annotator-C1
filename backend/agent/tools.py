@@ -16,12 +16,19 @@ from claude_agent_sdk import create_sdk_mcp_server, tool
 
 from agent import config as agent_config
 from agent import store
+from agent.pipeline_tools import (
+    PIPELINE_APPROVAL_TOOLS,
+    PIPELINE_TOOL_NAMES,
+    build_pipeline_tools,
+    pipeline_approval_summary,
+)
 
 SERVER_NAME = "cv"
 
 # Tools that change review data need a human click.
 APPROVAL_TOOLS = {
     f"mcp__{SERVER_NAME}__approve_batch": "Approve batch",
+    **{f"mcp__{SERVER_NAME}__{n}": label for n, label in PIPELINE_APPROVAL_TOOLS.items()},
 }
 
 # Dashboard pages the agent can send the user to.
@@ -456,7 +463,7 @@ def build_cv_server(
         list_models, inspect_roboflow_project, list_jobs, get_job, wait_for_job,
         review_flags, start_auto_annotate, control_job, approve_batch,
         show_page, record_run,
-    ]
+    ] + build_pipeline_tools(project_id, emit)
     return create_sdk_mcp_server(SERVER_NAME, tools=tools)
 
 
@@ -465,7 +472,7 @@ def tool_names() -> List[str]:
         f"mcp__{SERVER_NAME}__{n}" for n in (
             "list_models", "inspect_roboflow_project", "list_jobs", "get_job",
             "wait_for_job", "review_flags", "start_auto_annotate", "control_job",
-            "approve_batch", "show_page", "record_run",
+            "approve_batch", "show_page", "record_run", *PIPELINE_TOOL_NAMES,
         )
     ]
 
@@ -474,4 +481,7 @@ def approval_summary(tool_name: str, tool_input: Dict[str, Any]) -> Optional[str
     label = APPROVAL_TOOLS.get(tool_name)
     if not label:
         return None
+    short = tool_name.rsplit("__", 1)[-1]
+    if short in PIPELINE_APPROVAL_TOOLS:
+        return pipeline_approval_summary(short, tool_input)
     return f"{label} {tool_input.get('batchId')} of job {tool_input.get('jobId')}"

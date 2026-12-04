@@ -34,3 +34,7 @@ claude-agent-sdk>=0.2.189
 # Apple Silicon MLX runtime (automatically skipped on Linux/Windows/NVIDIA)
 mlx>=0.32.4; sys_platform == "darwin" and platform_machine == "arm64"
 mlx-vlm>=0.7.12; sys_platform == "darwin" and platform_machine == "arm64"
+# Pipeline: ONNX export (opset 11 + simplify) and ONNX vs .pt check
+onnx>=1.16
+onnxslim>=0.1.50
+onnxruntime>=1.20

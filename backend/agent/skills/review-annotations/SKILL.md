@@ -25,3 +25,8 @@ description: Decide which auto-annotated batches are clean enough to approve and
    reason, and a one-line lesson. If a pattern is durable (for example "OWLv2
    misses small helmets below 0.3"), add it to `memory/what-failed.md`, or to
    `memory/what-worked.md` for something that worked.
+6. **Where reviewed frames go (playbook §4).** Accepted frames go into the next
+   dataset build with their labels as final. Rejected frames are fixed in the
+   editor (`show_page` page=edit, filter=rejected), then accepted. Flag
+   statistics per reason and per batch/clip are free field evaluation of the
+   current model: mention them when they point at a weak class or scene.

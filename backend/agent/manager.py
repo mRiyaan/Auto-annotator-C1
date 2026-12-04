@@ -66,7 +66,10 @@ or print API keys. Annotations are reviewed and edited inside this dashboard;
 nothing is pushed back to Roboflow. Whenever your answer sends the user to
 frames (to review, approve or fix), call `cv.show_page` so they get a button
 straight to the right Verify view (`verify` for the grid, `edit` for the
-editor, with the job, batch and filter set). When you finish a task, end with
+editor, with the job, batch and filter set). For pipeline work (label rule,
+videos, frames, datasets, training, evaluation, edge export, mining) follow
+the vision-pipeline skill and knowledge/playbook.md, and use `cv.show_file`
+to show contact sheets, error sheets and reports. When you finish a task, end with
 a 2-5 line summary of what you did, what you found, and the recommended next
 step.
 """
@@ -126,8 +129,78 @@ def build_prompt(kind: str, message: str, params: Dict[str, Any]) -> tuple[str, 
             "buttons for the batches or frames the user still has to check or "
             "fix in the editor." + note,
         )
+    if kind == "pipeline":
+        return _pipeline_prompt(str(params.get("step") or "next"), params, note)
     title = message.strip().splitlines()[0][:80] if message.strip() else "Chat"
     return title, message.strip() or "Summarize this project's state and memory."
+
+
+PIPELINE_STEPS: Dict[str, tuple[str, str]] = {
+    "next": (
+        "Next pipeline step",
+        "Call cv.pipeline_status and do the suggested next stage (or the most "
+        "useful one if several are open), following the vision-pipeline skill.",
+    ),
+    "label_rule": (
+        "Write the label rule",
+        "Draft the label rule and class order with the write-label-rule skill and "
+        "submit it with cv.set_label_rule for the user's approval.",
+    ),
+    "intake": (
+        "Video intake",
+        "Inventory the videos in {videoDir} with cv.inventory_videos and wait for it. "
+        "Then show the contact sheet (show_file), mark clips with review_clips "
+        "(exclude broken, duplicate and clearly irrelevant clips with reasons; keep "
+        "the rest unless unsure, then leave them pending and list them), and "
+        "propose hold-out test clips (different times/cameras) via set_holdout_clips.",
+    ),
+    "frames": (
+        "Extract frames",
+        "Extract frames from the kept clips with cv.extract_frames (choose fps from "
+        "clip length and motion, playbook §2.3) and wait. Report kept vs skipped "
+        "dark / near-duplicate frames per clip.",
+    ),
+    "prelabel": (
+        "Pre-label frames",
+        "Pre-label up to {maxFrames} unused frames: choose the model with the "
+        "choose-annotation-model skill, call cv.prelabel_frames, wait_for_job, then "
+        "review_flags. Finish with show_page buttons to Verify and the editor.",
+    ),
+    "dataset": (
+        "Build dataset",
+        "Build the next dataset version with the build-dataset skill and report it.",
+    ),
+    "train": (
+        "Train model",
+        "Plan and start a training run with the train-and-evaluate skill "
+        "(cv.train_model needs the user's approval), then wait once and report progress.",
+    ),
+    "evaluate": (
+        "Evaluate model",
+        "Evaluate the latest run against the current best with the "
+        "train-and-evaluate skill, show the error sheet, and recommend whether to "
+        "promote it (cv.mark_best_model needs approval).",
+    ),
+    "edge": (
+        "Edge export",
+        "Prepare the current best model for the edge device with the edge-export skill.",
+    ),
+    "mine": (
+        "Mine hard frames",
+        "Mine hard frames with cv.mine_hard_frames using the current best model, "
+        "wait, summarize the reasons, and start the next round with "
+        "cv.prelabel_frames(fromMining=true) if there are enough frames.",
+    ),
+}
+
+
+def _pipeline_prompt(step: str, params: Dict[str, Any], note: str) -> tuple[str, str]:
+    title, text = PIPELINE_STEPS.get(step, PIPELINE_STEPS["next"])
+    text = text.format(
+        videoDir=params.get("videoDir") or "the folder the user gives (ask if missing)",
+        maxFrames=int(params.get("maxFrames") or 200),
+    )
+    return title, text + note
 
 
 class AgentManager:

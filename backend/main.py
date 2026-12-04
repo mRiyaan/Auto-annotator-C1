@@ -18,6 +18,7 @@ from auto_annotate.manager import auto_annotate_manager
 from auto_annotate.pytorch_engine import pytorch_engine
 from auto_annotate.router import router as auto_annotate_router
 from agent.router import router as agent_router
+from pipeline.router import router as pipeline_router
 
 import config
 import db
@@ -75,6 +76,7 @@ app.add_middleware(
 )
 app.include_router(auto_annotate_router)
 app.include_router(agent_router)
+app.include_router(pipeline_router)
 
 
 def _safe_filename(name: Optional[str], fallback: str) -> str:

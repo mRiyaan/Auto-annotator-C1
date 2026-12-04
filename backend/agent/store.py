@@ -78,6 +78,9 @@ reasoning briefly, and record what you learn in memory.
 Workspace / project: {rf}
 The Roboflow API key is injected by the backend; never ask for it or print it.
 
+## Pipeline (KNOWLEDGE.md)
+{_pipeline_section(project)}
+
 ## How to work
 - Read `memory/what-worked.md`, `memory/what-failed.md` and the tail of
   `memory/runs.jsonl` before making a decision, so each round starts where the
@@ -91,7 +94,35 @@ The Roboflow API key is injected by the backend; never ask for it or print it.
 - After each run, call `cv.record_run` with what you did and the outcome, and
   update `what-worked.md` / `what-failed.md` when you learn something durable.
 - Bounding boxes are integer [xmin, ymin, xmax, ymax] normalized to 0..1000.
+- For pipeline work follow `knowledge/playbook.md` and the `vision-pipeline`
+  skill: label rule first; people verify, models pre-label; split by time and
+  source; evaluate the way you deploy; never delete (the backend moves and
+  logs); ask before long or irreversible steps (those tools need approval).
 """
+
+
+def _pipeline_section(project: AgentProject) -> str:
+    try:
+        from pipeline import paths as ppaths
+
+        meta = ppaths.meta(project.id)
+    except Exception:
+        return "(pipeline unavailable)"
+    rule = meta.get("labelRule") or "(not written yet: write it before any annotation round)"
+    order = ", ".join(f"{i}: {c}" for i, c in enumerate(meta.get("classOrder") or [])) or "(not set)"
+    best = meta.get("currentBestRun") or "(none yet)"
+    holdout = ", ".join(meta.get("holdoutClips") or []) or "(none)"
+    return (
+        f"Stages: label rule → video intake → frames → pre-label → Verify & fix → "
+        f"dataset (set_vN) → train (run_vN) → evaluate → edge export (model_vN) → "
+        f"mine failures → next round. Use `cv.pipeline_status` to see where we are.\n\n"
+        f"**Label rule:** {rule}\n\n"
+        f"**Class order:** {order}\n\n"
+        f"**Deployed config:** conf {meta.get('deployConf')}, NMS IoU {meta.get('deployIou')}, "
+        f"imgsz {meta.get('imgsz')}, letterbox with black bars\n\n"
+        f"**Current best model:** {best}  ·  **Hold-out clips:** {holdout}\n\n"
+        f"The playbook is `knowledge/playbook.md` (read the relevant section before a stage)."
+    )
 
 
 def _init_workspace(project: AgentProject) -> None:
@@ -110,12 +141,22 @@ def _init_workspace(project: AgentProject) -> None:
             "# What failed\n\nNothing recorded yet.\n", encoding="utf-8"
         )
     sync_skills(project.id)
+    sync_knowledge(project.id)
     (root / "CLAUDE.md").write_text(render_claude_md(project), encoding="utf-8")
 
 
+def sync_knowledge(project_id: str) -> None:
+    src = agent_config.KNOWLEDGE_FILE
+    if src.exists():
+        dest = project_dir(project_id) / "knowledge" / "playbook.md"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dest)
+
+
 def refresh_workspace(project: AgentProject) -> None:
-    """Rewrite CLAUDE.md and add any new bundled skills before each task."""
+    """Rewrite CLAUDE.md, refresh skills and the playbook before each task."""
     sync_skills(project.id)
+    sync_knowledge(project.id)
     (project_dir(project.id) / "CLAUDE.md").write_text(
         render_claude_md(project), encoding="utf-8"
     )
